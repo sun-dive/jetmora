@@ -5,8 +5,12 @@
 // ⚠ Only oracle=bsv vectors are this set's contract. oracle=013 belongs to `BT`; oracle=jetmora to
 //   jetmora's own set. Running the wrong subset against the wrong interpreter proves nothing.
 //
-//   php server/verify-sv.php            → the 49 bsv vectors
-//   php server/verify-sv.php --all      → all 75, so the misses are visible and attributable
+//   php server/verify-sv.php            → the bsv vectors
+//   php server/verify-sv.php --all      → every vector, so the misses are visible and attributable
+//
+// A vector with `tx` is a spend: `script` unlocks, `lock` is the locking script, run with the transaction, the
+// input and the amount spent (core.json version 2). A vector with `error` must fail, and for that reason: the
+// interpreter's message must contain it. "invalid spend" names no reason: the spend must throw or end false.
 declare(strict_types=1);
 require_once __DIR__ . '/interpreter-sv.php';
 
@@ -26,8 +30,20 @@ $failures = [];
 foreach ($doc['vectors'] as $v) {
   if (!in_array($v['oracle'], $want, true)) { $skip++; continue; }
   $vm = new InterpreterSV();
+  $mustFail = !isset($v['stack']);
+  $why = $v['error'] ?? '';
   try {
-    $stack = $vm->run(hex2bin($v['script']));
+    $stack = isset($v['tx'])
+      ? $vm->runSpend(hex2bin($v['script']), hex2bin($v['lock']), BsvTx::parse($v['tx']), (int)$v['input'], (int)$v['amount'])
+      : $vm->run(hex2bin($v['script']));
+    if ($mustFail) {
+      // a spend that ends false fails as a node judges it; any other must-fail vector has to throw
+      if ($why === 'invalid spend' && !InterpreterSV::toBool($stack ? end($stack) : '')) { $pass++; continue; }
+      $fail++;
+      $failures[] = [$v['id'], $v['oracle'], "expected to fail: $why",
+        'got      ' . implode(' ', array_map('bin2hex', $stack))];
+      continue;
+    }
     $got   = sv_stack_hash($stack);
     $ok    = isset($v['result_hash']) && $got === $v['result_hash'];
     if ($ok) { $pass++; }
@@ -38,11 +54,11 @@ foreach ($doc['vectors'] as $v) {
         'got      ' . implode(' ', array_map('bin2hex', $stack))];
     }
   } catch (Throwable $e) {
-    // A vector with no expected stack is meant to fail; treat a throw as the expected outcome.
-    if (!isset($v['stack'])) { $pass++; continue; }
+    // a must-fail vector passes only when it fails for its reason
+    if ($mustFail && ($why === '' || $why === 'invalid spend' || str_contains($e->getMessage(), $why))) { $pass++; continue; }
     $fail++;
     $failures[] = [$v['id'], $v['oracle'],
-      'expected ' . implode(' ', $v['stack']), 'threw    ' . $e->getMessage()];
+      $mustFail ? "expected to fail: $why" : 'expected ' . implode(' ', $v['stack']), 'threw    ' . $e->getMessage()];
   }
 }
 
