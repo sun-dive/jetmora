@@ -1243,3 +1243,7 @@ export function covenantUnlock(cov, { sig = [], inputs = {}, spenderOutputs = []
   out.push(pushData(spenderOutputs), pushData(preimage))
   return out
 }
+
+/** For the reader (unbasic-sv-beta.mjs): the frame's runs as this compiler writes them, and its parser. */
+export const FRAME = Object.freeze({ pushTxVerifyOps, PREIMAGE })
+export const parseBasic = (src, cov = false) => parseProgram(src, cov)
