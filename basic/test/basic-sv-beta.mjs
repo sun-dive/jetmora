@@ -204,9 +204,29 @@ for (const [src, why] of REFUSE) {
   try { compileCovenant(src, { state: { n: 1, k: new Array(33).fill(2) } }) } catch (e) { err = e.message }
   check(err?.includes(why), `refuse ${JSON.stringify(src.slice(D.length))}: ${err ?? 'compiled'}`)
 }
+// an ELSE IF chain, closed by one END IF, is the IFs nested in each ELSE: the same bytes
+const H = 'DIM n%2, k$33\nINPUT a%1\n'
+const A1 = 'OUTPUT 0 = THIS WITH n = 1\n', A2 = 'OUTPUT 0 = THIS WITH n = 2\n', A3 = 'OUTPUT 0 = THIS WITH n = 3\n'
+const CHAINS = [
+  [H + `IF a = 1 THEN\n${A1}ELSE IF a = 2 THEN\n${A2}ELSE\n${A3}END IF\n`,
+    H + `IF a = 1 THEN\n${A1}ELSE\nIF a = 2 THEN\n${A2}ELSE\n${A3}END IF\nEND IF\n`],
+  [H + `IF a = 1 THEN\n${A1}ELSE IF a = 2 THEN\n${A2}ELSE IF a = 3 THEN\n${A3}END IF\nVERIFY a > 0\n`,
+    H + `IF a = 1 THEN\n${A1}ELSE\nIF a = 2 THEN\n${A2}ELSE\nIF a = 3 THEN\n${A3}END IF\nEND IF\nEND IF\nVERIFY a > 0\n`],
+  [H + `n = 0\nIF a = 1 THEN\nn = 1\nELSE IF a = 2 THEN n = 2\nEND IF\n${A1}`,
+    H + `n = 0\nIF a = 1 THEN\nn = 1\nELSE\nIF a = 2 THEN n = 2\nEND IF\n${A1}`],
+]
+const st2 = { state: { n: 1, k: new Array(33).fill(2) } }
+for (const [chain, nested] of CHAINS) {
+  check(same([...compileCovenant(chain, st2).script], [...compileCovenant(nested, st2).script]), `the chain ${JSON.stringify(chain.slice(H.length, H.length + 60))} is not its nested IFs`)
+}
+let twoEnds
+try { compileCovenant(H + `IF a = 1 THEN\n${A1}ELSE IF a = 2 THEN\n${A2}END IF\nEND IF\n`, st2) } catch (e) { twoEnds = e.message }
+check(twoEnds?.includes('an ELSE IF chain is closed by one END IF'), `a chain closed twice: ${twoEnds ?? 'compiled'}`)
+
 // the words are a covenant's only: elsewhere a program compiles, or is refused, word for word as 1.0 has it
 const outcome = (m, src) => { try { return { ops: m.compileBasic(src, { stack: ['THIS', 'PAY', 'k'] }).ops } } catch (e) { return { error: e.message } } }
-for (const src of ['INPUT = 1', 'OUTPUT = 2', 'x = THIS + PAY', 'INPUT x$33', 'OUTPUT 0 = THIS', 'SIGNED BY k', 'NOT BEFORE 5', 'x = TXID']) {
+for (const src of ['INPUT = 1', 'OUTPUT = 2', 'x = THIS + PAY', 'INPUT x$33', 'OUTPUT 0 = THIS', 'SIGNED BY k', 'NOT BEFORE 5', 'x = TXID',
+  'k = 0\nIF THIS = 1 THEN\nk = 1\nELSE IF THIS = 2 THEN\nk = 2\nEND IF\nEND IF', 'IF THIS = 1 THEN\nk = 1\nELSE IF THIS = 2 THEN\nk = 2\nEND IF']) {
   check(same(outcome(beta, src), outcome(v10, src)), `compileBasic ${JSON.stringify(src)}: not as 1.0`)
 }
 // an opcode with no number is refused, never written as a zero byte

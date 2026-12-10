@@ -318,7 +318,8 @@ function parseStmts(p, stopAt, lineScoped = false) {
     if (t.k === 'kw' && t.v === 'NEXT') throw new Error('BASIC: a NEXT with no FOR to close')
     if (t.k === 'kw' && t.v === 'VERIFY') { p.next(); out.push({ t: 'verify', e: p.expr() }); continue }
     if (t.k === 'kw' && (t.v === 'END' || t.v === 'ENDIF')) {
-      throw new Error(`BASIC: ${t.v === 'END' ? 'END IF' : 'ENDIF'} with no open IF block to close`)
+      throw new Error(`BASIC: ${t.v === 'END' ? 'END IF' : 'ENDIF'} with no open IF block to close` +
+        (p.cov ? ' (an ELSE IF chain is closed by one END IF)' : ''))
     }
     if (t.k === 'kw' && t.v === 'DIM') {
       if (lineScoped) throw new Error('BASIC: DIM declares the script\'s layout — it cannot sit inside an IF')
@@ -356,17 +357,33 @@ function ifStmt(p) {
   const cond = p.expr()
   p.expect('THEN')
   if (p.peek()?.k === 'eol' || !p.peek()) {
-    const thn = parseStmts(p, ['ELSE', 'END', 'ENDIF'])
-    const els = p.eat('ELSE') ? parseStmts(p, ['END', 'ENDIF']) : []
+    const node = ifBlockArms(p, cond)
     if (!p.eat('ENDIF')) {
       if (!p.eat('END')) throw new Error('BASIC: an IF written as a block has to be closed by END IF')
       if (!p.eat('IF')) throw new Error('BASIC: END on its own — did you mean END IF?')
     }
-    return { t: 'if', cond, then: thn, else: els }
+    return node
   }
   const thn = parseStmts(p, ['ELSE'], true)
   const els = p.eat('ELSE') ? parseStmts(p, [], true) : []
   return { t: 'if', cond, then: thn, else: els }
+}
+
+/**
+ * A block IF's arms, up to the END IF that closes them. In a covenant, `ELSE IF c THEN` ending its line goes on the
+ * chain, and the chain's one END IF closes it; it is the IF nested in the ELSE arm, so the Script is the same.
+ */
+function ifBlockArms(p, cond) {
+  const thn = parseStmts(p, ['ELSE', 'END', 'ENDIF'])
+  if (!p.eat('ELSE')) return { t: 'if', cond, then: thn, else: [] }
+  if (p.cov && p.peek()?.k === 'kw' && p.peek().v === 'IF') {
+    const at = p.p
+    p.next()
+    const c = p.expr()
+    if (p.eat('THEN') && (p.peek()?.k === 'eol' || !p.peek())) return { t: 'if', cond, then: thn, else: [ifBlockArms(p, c)] }
+    p.p = at                                                 // a one-line IF in the ELSE arm
+  }
+  return { t: 'if', cond, then: thn, else: parseStmts(p, ['END', 'ENDIF']) }
 }
 
 /** `DIM v%5, tag$20`: widths in bytes, 1 to 75, so each field is a one-byte-length push and the offsets hold. */
@@ -882,6 +899,7 @@ export function compileState(src, env) {
 //   NOT BEFORE t                     the lock time is at least t and of t's kind (below 500,000,000 a block
 //                                    height, from there a time), and the sequence is not final
 //   TXID                             the transaction the spent output sits in, as its bytes run in the outpoint
+//   ELSE IF c THEN                   at the end of its line, goes on a block IF's chain; one END IF closes the chain
 //
 // Outputs are numbered from 0 on each path through the program; the spender's own outputs follow them. A spend
 // pushes, bottom first: the signature (when the program says SIGNED BY), each INPUT, the spender's outputs
