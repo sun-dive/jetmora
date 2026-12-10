@@ -56,9 +56,10 @@ for (const [i, c] of doc.calls.entries()) {
 
 // ── the covenant words, judged by the SV interpreter ─────────────────────────────────────────────────
 // A test covenant with three spends: 1 replicates (anyone; this token back with `born` written from TXID, a copy for
-// newHolder, the fee to owner), 2 transfers (signed by the holder), 3 readies (signed, not before `ready`). Each is
-// made as it should be, then broken one way at a time; spend-sv.php makes the preimage and signatures and runs it.
-const SRC = `DIM phase%1, holder$33, owner$33, fee%4, born$32, ready%5
+// newHolder, the fee to the owner and the reward to the holder), 2 transfers (signed by the holder), 3 readies (signed,
+// not before `ready`). Each is made as it should be, then broken one way at a time; spend-sv.php makes the preimage
+// and signatures and runs it.
+const SRC = `DIM phase%1, holder$33, owner$33, fee%4, reward%4, born$32, ready%5
 INPUT spend%1, newHolder$33
 birth = born
 IF SAMEBYTES(born, NUM2BIN(0, 32)) THEN birth = TXID
@@ -66,6 +67,7 @@ IF spend = 1 THEN
   OUTPUT 0 = THIS WITH born = birth
   OUTPUT 1 = THIS WITH holder = newHolder, born = NUM2BIN(0, 32)
   OUTPUT 2 = PAY fee TO owner
+  OUTPUT 3 = PAY reward TO holder
 ELSE
   SIGNED BY holder
   IF spend = 2 THEN
@@ -92,7 +94,7 @@ const p2pkh = (pub) => [0x76, 0xa9, 0x14, ...crypto.createHash('ripemd160').upda
 const HOLDER = priv(1), STRANGER = priv(9)
 const holderPub = pubOf(HOLDER), ownerPub = pubOf(priv(2)), newPub = pubOf(priv(3))
 const T0 = 1_800_000_000
-const base = { phase: 1, holder: holderPub, owner: ownerPub, fee: 500, born: new Array(32).fill(0), ready: T0 }
+const base = { phase: 1, holder: holderPub, owner: ownerPub, fee: 500, reward: 200, born: new Array(32).fill(0), ready: T0 }
 const script = (state, src = SRC) => [...compileCovenant(src, { state }).script]
 const PREV = [...crypto.createHash('sha256').update('the spent output').digest()]
 const change = { value: 1000, script: p2pkh(holderPub) }
@@ -105,6 +107,7 @@ const repOuts = (s, o = {}) => [
   { value: o.value ?? 1, script: script({ ...s, born: o.born ?? PREV }) },
   { value: o.value ?? 1, script: script({ ...s, holder: o.holder ?? newPub, born: new Array(32).fill(0) }) },
   { value: o.fee ?? s.fee, script: p2pkh(ownerPub) },
+  { value: o.reward ?? s.reward, script: p2pkh(o.rewardTo ?? s.holder) },
 ]
 // a field set from an INPUT of any length: only the output's own width check stands between it and the next script
 const SRC2 = 'DIM k$33\nINPUT x$\nOUTPUT 0 = THIS WITH k = x\n'
@@ -126,6 +129,8 @@ const INJECT = (() => {
 const SPENDS = [
   spend('replicate', true, { outs: repOuts(base), inputs: { spend: 1, newHolder: newPub } }),
   spend('replicate: the fee one sat short', false, { outs: repOuts(base, { fee: 499 }), inputs: { spend: 1, newHolder: newPub } }),
+  spend('replicate: the reward one sat short', false, { outs: repOuts(base, { reward: 199 }), inputs: { spend: 1, newHolder: newPub } }),
+  spend('replicate: the reward to the new holder', false, { outs: repOuts(base, { rewardTo: newPub }), inputs: { spend: 1, newHolder: newPub } }),
   spend('replicate: the copy for someone else', false, { outs: repOuts(base, { holder: ownerPub }), inputs: { spend: 1, newHolder: newPub } }),
   spend('replicate: born as the txid is displayed', false, { outs: repOuts(base, { born: PREV.slice().reverse() }), inputs: { spend: 1, newHolder: newPub } }),
   spend('replicate: born already written, kept', true, { state: { ...base, born: new Array(32).fill(7) }, outs: repOuts({ ...base, born: new Array(32).fill(7) }, { born: new Array(32).fill(7) }), inputs: { spend: 1, newHolder: newPub } }),
