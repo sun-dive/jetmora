@@ -37,8 +37,10 @@ final class InterpreterSV
   private array $stack = [];
   /** @var string[] alt stack */
   private array $alt = [];
-  /** @var bool[] conditional execution stack, one entry per open IF */
+  /** @var array<int,array{0:bool,1:bool}> one entry per open IF: whether its branch runs, whether its ELSE was seen */
   private array $cond = [];
+  /** while the unlocking script runs, the locking script after it: a signature there signs both (Chronicle) */
+  private ?string $checksigData = null;
   private int $opCount = 0;
   /** the spend a signature is checked against: [BsvTx $tx, int $input, int $amount], or null in `run()` */
   private ?array $spend = null;
@@ -48,6 +50,8 @@ final class InterpreterSV
 
   /** BSV's largest stack element since Genesis; `OP_NUM2BIN` refuses a size past it */
   private const MAX_ELEMENT = 0xffffffff;
+  /** the longest number an opcode takes after Chronicle (the node's MAX_SCRIPT_NUM_LENGTH_AFTER_CHRONICLE) */
+  private const MAX_NUM_BYTES = 32_000_000;
 
   /** Operator policy, never a protocol constant (§4.5). Past the budget there is simply no proof. */
   public function __construct(private int $maxOps = 200000) {}
@@ -102,10 +106,15 @@ final class InterpreterSV
     return array_pop($this->stack);
   }
   private function push(string $b): void { $this->stack[] = $b; }
-  private function popInt(): GMP { return self::toInt($this->pop()); }
+  private function popInt(): GMP
+  {
+    $b = $this->pop();
+    if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('a number longer than 32,000,000 bytes');
+    return self::toInt($b);
+  }
   private function pushInt(GMP $v): void { $this->push(self::fromInt($v)); }
   private function executing(): bool {
-    foreach ($this->cond as $c) if (!$c) return false;
+    foreach ($this->cond as $c) if (!$c[0]) return false;
     return true;
   }
 
@@ -130,29 +139,33 @@ final class InterpreterSV
   {
     $this->stack = [];
     $this->spend = [$tx, $input, $amount];
-    $this->exec($unlock);
+    $this->exec($unlock, $lock);
     $this->exec($lock);
     return $this->stack;
   }
 
   /** One script on the current main stack. */
-  private function exec(string $script): void
+  private function exec(string $script, ?string $checksigData = null): void
   {
     $this->alt = $this->cond = [];
     $this->opCount = 0;
     $this->script = $script;
     $this->codeFrom = 0;
+    $this->checksigData = $checksigData;
     $len = strlen($script);
     $i = 0;
+    $returned = false;
 
     while ($i < $len) {
       if (++$this->opCount > $this->maxOps) throw new SvScriptError('op budget exhausted');
       $op = ord($script[$i]); $i++;
+      // after an OP_RETURN inside an IF nothing more runs but another OP_RETURN; the rest must still parse (Genesis)
+      $exec = $this->executing() && (!$returned || $op === 0x6a);
 
       // ── pushes ───────────────────────────────────────────────────────────────────────────────────
       if ($op >= 1 && $op <= 0x4b) {
         if ($i + $op > $len) throw new SvScriptError('push past end of script');
-        if ($this->executing()) $this->push(substr($script, $i, $op));
+        if ($exec) $this->push(substr($script, $i, $op));
         $i += $op;
         continue;
       }
@@ -163,40 +176,49 @@ final class InterpreterSV
         for ($k = 0; $k < $w; $k++) $n |= ord($script[$i + $k]) << (8 * $k);  // little-endian
         $i += $w;
         if ($i + $n > $len) throw new SvScriptError('pushdata past end of script');
-        if ($this->executing()) $this->push(substr($script, $i, $n));
+        if ($exec) $this->push(substr($script, $i, $n));
         $i += $n;
         continue;
       }
 
       // ── conditionals run even when not executing; everything else does not ───────────────────────
       switch ($op) {
-        case 0x63: case 0x64:                                   // OP_IF / OP_NOTIF
-          if (!$this->executing()) { $this->cond[] = false; break; }
-          $v = self::toBool($this->pop());
-          $this->cond[] = ($op === 0x63) ? $v : !$v;
+        case 0x63: case 0x64: case 0x65: case 0x66: {           // OP_IF / OP_NOTIF / OP_VERIF / OP_VERNOTIF
+          $v = false;
+          if ($exec) {
+            $top = $this->pop();
+            // VERIF: whether the top is exactly the spending transaction's version, its 4 bytes (Chronicle)
+            $v = ($op === 0x65 || $op === 0x66) ? $top === $this->versionBytes() : self::toBool($top);
+            if ($op === 0x64 || $op === 0x66) $v = !$v;
+          }
+          $this->cond[] = [$v, false];
           break;
-        case 0x67:                                              // OP_ELSE
-          if (!$this->cond) throw new SvScriptError('OP_ELSE without OP_IF');
-          $this->cond[count($this->cond) - 1] = !$this->cond[count($this->cond) - 1];
+        }
+        case 0x67:                                              // OP_ELSE: one to an IF since Genesis
+          if (!$this->cond) throw new SvScriptError('unbalanced conditional: OP_ELSE without OP_IF');
+          $k = count($this->cond) - 1;
+          if ($this->cond[$k][1]) throw new SvScriptError('unbalanced conditional: a second OP_ELSE');
+          $this->cond[$k] = [!$this->cond[$k][0], true];
           break;
         case 0x68:                                              // OP_ENDIF
           if (!$this->cond) throw new SvScriptError('OP_ENDIF without OP_IF');
           array_pop($this->cond);
           break;
 
-        // ⚠ 0.1.3 semantics, which the `bsv` vectors confirm: OP_RETURN does NOT fail. It jumps to the
-        //   end of the script and the stack SURVIVES. `return.dropsRest` proves the tail is ignored.
+        // OP_RETURN does NOT fail (Genesis). At the top level the script ends there and the stack stands, whatever
+        // follows (`return.dropsRest`). Inside an IF nothing more runs, but the rest must still parse: its IFs close.
         case 0x6a:
-          if ($this->executing()) { $i = $len; }
+          if (!$exec) break;
+          if (!$this->cond) return;
+          $returned = true;
           break;
 
         case 0xab:                                              // OP_CODESEPARATOR
-          if ($this->executing()) $this->codeFrom = $i;          // a signature covers the script from here on
+          if ($exec) $this->codeFrom = $i;                      // a signature covers the script from here on
           break;
 
         default:
-          if (!$this->executing()) break;
-          $this->step($op);
+          if ($exec) $this->step($op);
       }
     }
 
@@ -389,31 +411,214 @@ final class InterpreterSV
 
       // ── signatures ────────────────────────────────────────────────────────────────────────────────
       case 0xac: case 0xad: {                                                 // OP_CHECKSIG / CHECKSIGVERIFY
+        if ($this->spend === null) throw new SvScriptError('OP_CHECKSIG needs the spending transaction');
         $pub = $this->pop(); $sig = $this->pop();
-        $ok = $this->checkSig($sig, $pub);
+        $this->checkEncoding($sig, $pub);
+        $ok = $this->checkSig($sig, $pub, $this->scriptCode());
         if ($op === 0xad) { if (!$ok) throw new SvScriptError('OP_CHECKSIGVERIFY failed'); return; }
         $this->push($ok ? "\x01" : ''); return;
       }
+      case 0xae: case 0xaf: {                                                 // OP_CHECKMULTISIG / …VERIFY
+        // ([sig …] m [key …] n -- bool), and one more item below the signatures, taken unchecked. Signatures are
+        // tried against the keys in order, the last of each first; it fails once fewer keys are left than
+        // signatures.
+        if ($this->spend === null) throw new SvScriptError('OP_CHECKMULTISIG needs the spending transaction');
+        $nKeys = $this->popCount('public key count');
+        $this->opCount += $nKeys;
+        $keys = [];
+        for ($k = 0; $k < $nKeys; $k++) $keys[] = $this->pop();
+        $nSigs = $this->popCount('signature count');
+        if ($nSigs > $nKeys) throw new SvScriptError('OP_CHECKMULTISIG: more signatures than keys');
+        $sigs = [];
+        for ($k = 0; $k < $nSigs; $k++) $sigs[] = $this->pop();
+        $code = $this->scriptCode();
+        $ok = true;
+        for ($s = 0, $k = 0; $ok && $s < $nSigs; $k++) {
+          $this->checkEncoding($sigs[$s], $keys[$k]);
+          if ($this->checkSig($sigs[$s], $keys[$k], $code)) $s++;
+          if ($nSigs - $s > $nKeys - $k - 1) $ok = false;
+        }
+        $this->pop();                                                         // the extra item
+        if ($op === 0xaf) { if (!$ok) throw new SvScriptError('OP_CHECKMULTISIGVERIFY failed'); return; }
+        $this->push($ok ? "\x01" : ''); return;
+      }
+
+      // ── byte shifts: a string as one big-endian bit string of its own length; zeros come in ───────────
+      case 0x98: case 0x99: {                                                 // OP_LSHIFT / OP_RSHIFT (x n -- out)
+        $n = $this->popInt(); $x = $this->pop();
+        if (gmp_sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
+        $size = strlen($x);
+        if ($size === 0 || gmp_cmp($n, 8 * $size) >= 0) { $this->push(str_repeat("\x00", $size)); return; }
+        $v = gmp_import($x, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
+        $p = gmp_pow(2, gmp_intval($n));
+        $v = $op === 0x98 ? gmp_mod(gmp_mul($v, $p), gmp_pow(2, 8 * $size)) : gmp_div_q($v, $p);
+        $out = gmp_sign($v) === 0 ? '' : gmp_export($v, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
+        $this->push(str_pad($out, $size, "\x00", STR_PAD_LEFT)); return;
+      }
+
+      // ── Chronicle ─────────────────────────────────────────────────────────────────────────────────
+      case 0x62: $this->push($this->versionBytes()); return;                // OP_VER
+      case 0xb3: {                                                            // OP_SUBSTR (x begin length -- part)
+        $len = $this->popInt(); $begin = $this->popInt(); $x = $this->pop();
+        $size = strlen($x);
+        if (gmp_sign($begin) < 0 || gmp_cmp($begin, $size) >= 0 || gmp_sign($len) < 0
+            || gmp_cmp($len, gmp_sub($size, $begin)) > 0) throw new SvScriptError('OP_SUBSTR: out of range');
+        $this->push(substr($x, gmp_intval($begin), gmp_intval($len))); return;
+      }
+      case 0xb4: case 0xb5: {                                                 // OP_LEFT / OP_RIGHT (x n -- part)
+        $n = $this->popInt(); $x = $this->pop();
+        if (gmp_sign($n) < 0 || gmp_cmp($n, strlen($x)) > 0) throw new SvScriptError(sv_op_name($op) . ': out of range');
+        $k = gmp_intval($n);
+        $this->push($op === 0xb4 ? substr($x, 0, $k) : substr($x, strlen($x) - $k)); return;
+      }
+      case 0xb6: case 0xb7: {                                                 // OP_LSHIFTNUM / OP_RSHIFTNUM (x n -- out)
+        // x times or divided by 2ⁿ; the division truncates toward zero, as OP_DIV and OP_2DIV do
+        $n = $this->popInt(); $x = $this->popInt();
+        if (gmp_sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
+        if (gmp_sign($x) === 0) { $this->push(''); return; }
+        $bits = strlen(gmp_strval(gmp_abs($x), 2));
+        if ($op === 0xb7) {
+          $this->pushInt(gmp_cmp($n, $bits) >= 0 ? gmp_init(0) : gmp_div_q($x, gmp_pow(2, gmp_intval($n))));
+          return;
+        }
+        if (gmp_cmp(gmp_add($n, $bits), 8 * self::MAX_NUM_BYTES) >= 0)
+          throw new SvScriptError('OP_LSHIFTNUM: a number longer than 32,000,000 bytes');
+        $this->pushInt(gmp_mul($x, gmp_pow(2, gmp_intval($n)))); return;
+      }
+
+      // NOP1, NOP9, NOP10, and CHECKLOCKTIMEVERIFY and CHECKSEQUENCEVERIFY, which do nothing on a coin after Genesis
+      case 0xb0: case 0xb1: case 0xb2: case 0xb8: case 0xb9: return;
 
       default:
         throw new SvScriptError('unimplemented opcode ' . sv_op_name($op));
     }
   }
 
-  /**
-   * A signature over this spend: DER, then one sighash byte, which must carry FORKID. An empty signature is simply
-   * false. ⚠ Only the FORKID digest (BIP143) is modelled; a signature without FORKID is refused, as the vectors have
-   * none to judge another algorithm by.
-   */
-  private function checkSig(string $sig, string $pub): bool
+  /** What a signature here signs: this script from the last executed OP_CODESEPARATOR on, and while the unlocking
+   *  script runs, the locking script after it (Chronicle). */
+  private function scriptCode(): string
   {
-    if ($this->spend === null) throw new SvScriptError('OP_CHECKSIG needs the spending transaction');
+    return substr($this->script, $this->codeFrom) . ($this->checksigData ?? '');
+  }
+
+  /**
+   * The encoding every spend on BSV is held to, its FORKID rule turning strict encoding on: a strict DER signature
+   * (BIP66) whose sighash byte is ALL, NONE or SINGLE with FORKID, and a compressed or uncompressed public key.
+   * An empty signature passes, and is false. Low S is not required of a version 2 spend (Chronicle).
+   */
+  private function checkEncoding(string $sig, string $pub): void
+  {
+    if ($sig !== '') {
+      if (!self::strictDer($sig)) throw new SvScriptError('the signature is not strict DER');
+      $type = ord($sig[strlen($sig) - 1]);
+      $base = $type & 0x1f;                                   // less CHRONICLE, FORKID and ANYONECANPAY
+      if ($base < 1 || $base > 3) throw new SvScriptError('an undefined sighash type');
+      if (($type & BsvSighash::FORKID) === 0) throw new SvScriptError('Signature must use SIGHASH_FORKID');
+    }
+    $n = strlen($pub);
+    if (!(($n === 33 && ($pub[0] === "\x02" || $pub[0] === "\x03")) || ($n === 65 && $pub[0] === "\x04")))
+      throw new SvScriptError('the public key is neither compressed nor uncompressed');
+  }
+
+  /**
+   * A signature over this spend: DER, then one sighash byte. With CHRONICLE (0x20) it signs Bitcoin's original
+   * digest, otherwise BIP143's.
+   */
+  private function checkSig(string $sig, string $pub, string $scriptCode): bool
+  {
     if ($sig === '') return false;
     $type = ord($sig[strlen($sig) - 1]);
-    if (($type & BsvSighash::FORKID) === 0) throw new SvScriptError('Signature must use SIGHASH_FORKID');
     [$tx, $input, $amount] = $this->spend;
-    $digest = BsvSighash::hash($tx, $input, substr($this->script, $this->codeFrom), $amount, $type);
+    $digest = ($type & 0x20) !== 0
+      ? self::originalDigest($tx, $input, $scriptCode, $type)
+      : BsvSighash::hash($tx, $input, $scriptCode, $amount, $type);
     return Secp256k1::verifyDigest(substr($sig, 0, -1), $pub, $digest);
+  }
+
+  /** BIP66: 0x30 len 0x02 lenR R 0x02 lenS S, then the sighash byte; R and S positive, with no padding byte to spare. */
+  public static function strictDer(string $sig): bool
+  {
+    $n = strlen($sig);
+    if ($n < 9 || $n > 73) return false;
+    $b = array_values(unpack('C*', $sig));
+    if ($b[0] !== 0x30 || $b[1] !== $n - 3) return false;
+    $lenR = $b[3];
+    if (5 + $lenR >= $n) return false;
+    $lenS = $b[5 + $lenR];
+    if ($lenR + $lenS + 7 !== $n) return false;
+    if ($b[2] !== 0x02 || $lenR === 0 || ($b[4] & 0x80)) return false;
+    if ($lenR > 1 && $b[4] === 0x00 && !($b[5] & 0x80)) return false;
+    if ($b[$lenR + 4] !== 0x02 || $lenS === 0 || ($b[$lenR + 6] & 0x80)) return false;
+    if ($lenS > 1 && $b[$lenR + 6] === 0x00 && !($b[$lenR + 7] & 0x80)) return false;
+    return true;
+  }
+
+  /**
+   * Bitcoin's original signature digest: the transaction with every other input's script blanked, this input's
+   * script the script code less its OP_CODESEPARATORs, cut down by NONE, SINGLE and ANYONECANPAY, then the 4-byte
+   * sighash type, double SHA-256. SINGLE with no output at the input's index signs the number 1, as it always has.
+   */
+  public static function originalDigest(BsvTx $tx, int $nIn, string $scriptCode, int $type): string
+  {
+    $one = "\x01" . str_repeat("\x00", 31);
+    $base = $type & 0x1f;
+    $anyone = ($type & 0x80) !== 0;
+    if ($nIn >= count($tx->inputs) || ($base === 3 && $nIn >= count($tx->outputs))) return $one;
+    $code = self::withoutCodeSeparators($scriptCode);
+    $ins = $anyone ? [$nIn] : array_keys($tx->inputs);
+    $b = pack('V', $tx->version) . BsvBytes::varint(count($ins));
+    foreach ($ins as $k) {
+      $in = $tx->inputs[$k];
+      $b .= $in['txid'] . pack('V', $in['vout'])
+          . ($k === $nIn ? BsvBytes::varint(strlen($code)) . $code : "\x00")
+          . pack('V', ($k !== $nIn && ($base === 2 || $base === 3)) ? 0 : $in['sequence']);
+    }
+    $nOut = $base === 2 ? 0 : ($base === 3 ? $nIn + 1 : count($tx->outputs));
+    $b .= BsvBytes::varint($nOut);
+    for ($k = 0; $k < $nOut; $k++) {
+      if ($base === 3 && $k !== $nIn) { $b .= str_repeat("\xff", 8) . "\x00"; continue; }   // value -1, no script
+      $o = $tx->outputs[$k];
+      $b .= pack('P', $o['value']) . BsvBytes::varint(strlen($o['script'])) . $o['script'];
+    }
+    return BsvBytes::dsha256($b . pack('V', $tx->locktime) . pack('V', $type));
+  }
+
+  /** A script less its OP_CODESEPARATORs; pushed bytes are kept, and a push that runs past the end is kept as it is. */
+  private static function withoutCodeSeparators(string $s): string
+  {
+    $out = '';
+    for ($i = 0, $n = strlen($s); $i < $n;) {
+      $from = $i;
+      $op = ord($s[$i++]);
+      if ($op >= 1 && $op <= 0x4b) $i += $op;
+      elseif ($op >= 0x4c && $op <= 0x4e) {
+        $w = $op === 0x4c ? 1 : ($op === 0x4d ? 2 : 4);
+        if ($i + $w > $n) { $out .= substr($s, $from); break; }
+        $len = 0;
+        for ($k = 0; $k < $w; $k++) $len |= ord($s[$i + $k]) << (8 * $k);
+        $i += $w + $len;
+      }
+      if ($i > $n) { $out .= substr($s, $from); break; }
+      if ($op !== 0xab) $out .= substr($s, $from, $i - $from);
+    }
+    return $out;
+  }
+
+  /** The spending transaction's version, its 4 bytes little-endian, as OP_VER pushes it and OP_VERIF compares. */
+  private function versionBytes(): string
+  {
+    if ($this->spend === null) throw new SvScriptError('OP_VER needs the spending transaction');
+    return pack('V', $this->spend[0]->version);
+  }
+
+  /** A CHECKMULTISIG count: a number of at most 4 bytes, not negative. */
+  private function popCount(string $what): int
+  {
+    $b = $this->pop();
+    if (strlen($b) > 4) throw new SvScriptError("OP_CHECKMULTISIG: the $what is longer than 4 bytes");
+    $n = gmp_intval(self::toInt($b));
+    if ($n < 0) throw new SvScriptError("OP_CHECKMULTISIG: a negative $what");
+    return $n;
   }
 
   // ⚠⚠ TRUNCATION TOWARD ZERO, NOT FLOOR: -7/2 = -3, NOT -4. And the remainder takes the sign of the

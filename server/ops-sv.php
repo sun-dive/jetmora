@@ -42,6 +42,10 @@ const SV_OP = [
   'OP_RIPEMD160'=>0xa6, 'OP_SHA1'=>0xa7, 'OP_SHA256'=>0xa8, 'OP_HASH160'=>0xa9, 'OP_HASH256'=>0xaa,
   'OP_CODESEPARATOR'=>0xab, 'OP_CHECKSIG'=>0xac, 'OP_CHECKSIGVERIFY'=>0xad,
   'OP_CHECKMULTISIG'=>0xae, 'OP_CHECKMULTISIGVERIFY'=>0xaf,
+  // the expansion range, as the node's src/script/opcodes.h names it; Chronicle's five take NOP4 to NOP8
+  'OP_NOP1'=>0xb0, 'OP_CHECKLOCKTIMEVERIFY'=>0xb1, 'OP_CHECKSEQUENCEVERIFY'=>0xb2,
+  'OP_SUBSTR'=>0xb3, 'OP_LEFT'=>0xb4, 'OP_RIGHT'=>0xb5, 'OP_LSHIFTNUM'=>0xb6, 'OP_RSHIFTNUM'=>0xb7,
+  'OP_NOP9'=>0xb8, 'OP_NOP10'=>0xb9,
 ];
 
 /** number → name, for error messages and for `unbasic`-style rendering. */
