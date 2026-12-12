@@ -16,9 +16,11 @@
 // ★ And NEVER convert to decimal. Script numbers are little-endian binary; `gmp_import`/`gmp_export`
 //   speak binary directly. Decimal stringification dominated every timing it appeared in.
 //
-// ── CHRONICLE ONLY ───────────────────────────────────────────────────────────────────────────────────
-// A version 2 transaction's rules, as covenants are sent: no low-S rule, no minimal-number or minimal-push rule.
-// Version 1's extra relay rules are not modelled, so nothing here can drift back to them.
+// ── CHRONICLE ONLY, AS RELAYED ───────────────────────────────────────────────────────────────────────
+// A version 2 transaction's rules, as covenants are sent: no low-S rule, no minimal-number or minimal-push rule, no
+// clean stack, no null dummy. Version 1's extra relay rules are not modelled, so nothing here can drift back to them.
+// Relay policy is: a script that runs an upgradable NOP is refused, a number is at most 10,000 bytes and a script at
+// most 500,000 (src/policy/policy.h), so a spend judged here is one the network relays.
 //
 // ── SIGNATURES ───────────────────────────────────────────────────────────────────────────────────────
 // `OP_CHECKSIG` needs the spending transaction, so it runs only under `runSpend()`; `run()` has none and refuses
@@ -50,8 +52,11 @@ final class InterpreterSV
 
   /** BSV's largest stack element since Genesis; `OP_NUM2BIN` refuses a size past it */
   private const MAX_ELEMENT = 0xffffffff;
-  /** the longest number an opcode takes after Chronicle (the node's MAX_SCRIPT_NUM_LENGTH_AFTER_CHRONICLE) */
-  private const MAX_NUM_BYTES = 32_000_000;
+  /** the longest number an opcode takes, by relay policy (the node's DEFAULT_SCRIPT_NUM_LENGTH_POLICY); a block
+   *  may hold 32,000,000 bytes (MAX_SCRIPT_NUM_LENGTH_AFTER_CHRONICLE) */
+  private const MAX_NUM_BYTES = 10_000;
+  /** the longest script, by relay policy (DEFAULT_MAX_SCRIPT_SIZE_POLICY_AFTER_GENESIS) */
+  private const MAX_SCRIPT_BYTES = 500_000;
 
   /** Operator policy, never a protocol constant (§4.5). Past the budget there is simply no proof. */
   public function __construct(private int $maxOps = 200000) {}
@@ -109,7 +114,7 @@ final class InterpreterSV
   private function popInt(): GMP
   {
     $b = $this->pop();
-    if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('a number longer than 32,000,000 bytes');
+    if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('a number longer than 10,000 bytes (relay policy)');
     return self::toInt($b);
   }
   private function pushInt(GMP $v): void { $this->push(self::fromInt($v)); }
@@ -153,6 +158,7 @@ final class InterpreterSV
     $this->codeFrom = 0;
     $this->checksigData = $checksigData;
     $len = strlen($script);
+    if ($len > self::MAX_SCRIPT_BYTES) throw new SvScriptError('a script longer than 500,000 bytes (relay policy)');
     $i = 0;
     $returned = false;
 
@@ -482,15 +488,17 @@ final class InterpreterSV
           return;
         }
         if (gmp_cmp(gmp_add($n, $bits), 8 * self::MAX_NUM_BYTES) >= 0)
-          throw new SvScriptError('OP_LSHIFTNUM: a number longer than 32,000,000 bytes');
+          throw new SvScriptError('OP_LSHIFTNUM: a number longer than 10,000 bytes (relay policy)');
         $this->pushInt(gmp_mul($x, gmp_pow(2, gmp_intval($n)))); return;
       }
 
-      // NOP1, NOP9, NOP10, and CHECKLOCKTIMEVERIFY and CHECKSEQUENCEVERIFY, which do nothing on a coin after Genesis
-      case 0xb0: case 0xb1: case 0xb2: case 0xb8: case 0xb9: return;
+      // NOP1, NOP9, NOP10, and CHECKLOCKTIMEVERIFY and CHECKSEQUENCEVERIFY, which do nothing on a coin after Genesis:
+      // valid in a block, but relay policy refuses a script that runs one (DISCOURAGE_UPGRADABLE_NOPS)
+      case 0xb0: case 0xb1: case 0xb2: case 0xb8: case 0xb9:
+        throw new SvScriptError(sv_op_name($op) . ': NOPx reserved for soft-fork upgrades (relay policy)');
 
-      default:
-        throw new SvScriptError('unimplemented opcode ' . sv_op_name($op));
+      default:                                                                // OP_RESERVED, 1 and 2, and 0xba on
+        throw new SvScriptError('bad opcode ' . sv_op_name($op) . ': not one BSV runs');
     }
   }
 

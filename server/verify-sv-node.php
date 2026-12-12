@@ -8,9 +8,10 @@
 //
 // Each test is a spend, judged as the node's tests build it: a crediting transaction whose one output holds the
 // scriptPubKey, and a spending transaction whose one input runs the scriptSig. A test counts only when its rules are
-// this interpreter's: a coin created after Chronicle, spent by a version 2 transaction. So these are left out, and
-// counted: a coin from before Genesis; a coin from before Chronicle where the scripts use an opcode Chronicle changed;
-// a result only version 1's rules or relay policy give. Every test that counts must agree: OK, or a failure.
+// this interpreter's: a coin created after Chronicle, spent by a version 2 transaction, as relayed. So these are left
+// out, and counted: a coin from before Genesis; a coin from before Chronicle where the scripts use an opcode Chronicle
+// changed; a result only version 1's rules or relay policy give; a test of consensus alone that runs a NOP, which
+// relay policy refuses. Every test that counts must agree: OK, or a failure.
 declare(strict_types=1);
 require_once __DIR__ . '/interpreter-sv.php';
 
@@ -112,7 +113,9 @@ const SAME_IN_EVERY_ERA = [0x4f, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
   0x7a, 0x7b, 0x7c, 0x7d, 0x7f, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x98, 0x99, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa];
 // results only version 1's rules or relay policy give: a version 2 spend after Chronicle is not held to them
 const V1_OR_POLICY = ['SIG_PUSHONLY', 'CLEANSTACK', 'MINIMALDATA', 'SCRIPTNUM_MINENCODE', 'MINIMALIF', 'SIG_HIGH_S',
-  'SIG_NULLFAIL', 'NULLFAIL', 'SIG_NULLDUMMY', 'DISCOURAGE_UPGRADABLE_NOPS'];
+  'SIG_NULLFAIL', 'NULLFAIL', 'SIG_NULLDUMMY'];
+// the upgradable NOPs, which relay policy refuses (DISCOURAGE_UPGRADABLE_NOPS) and this interpreter with it
+const UPGRADABLE_NOPS = [0xb0, 0xb1, 0xb2, 0xb8, 0xb9];
 // the limits before Genesis: a stack of 1,000 items, a script of 10,000 bytes, a push of 520, 201 opcodes, 4-byte numbers
 const BEFORE_GENESIS_LIMITS = ['STACK_SIZE', 'SCRIPT_SIZE', 'PUSH_SIZE', 'OP_COUNT', 'SCRIPTNUM_OVERFLOW'];
 
@@ -121,7 +124,7 @@ $pass = 0;
 $sameRules = 0;
 $fail = [];
 $left = ['a coin from before Genesis' => 0, 'a coin from before Chronicle, with an opcode Chronicle changed' => 0,
-  "a result only version 1's rules or relay policy give" => 0];
+  "a result only version 1's rules or relay policy give" => 0, 'consensus alone, with a NOP relay policy refuses' => 0];
 
 foreach ($tests as $t) {
   if (count($t) < 5) continue;                                    // a comment
@@ -142,7 +145,9 @@ foreach ($tests as $t) {
     $ops = [...node_opcodes($sig), ...node_opcodes($pub)];
     // and not P2SH, which before Genesis runs the script the unlocking script pushes
     $p2sh = in_array('P2SH', $flags, true) && preg_match('/^\xa9\x14.{20}\x87$/s', $pub);
-    if ($p2sh || array_diff($ops, [0x00, ...SAME_IN_EVERY_ERA]) || node_longest_push($sig . $pub) > 520
+    // NOP1, NOP9 and NOP10 were always NOPs, so where the test asks relay policy's judgement of them, it is ours
+    $same = in_array('DISCOURAGE_UPGRADABLE_NOPS', $flags, true) ? [0x00, 0xb0, 0xb8, 0xb9, ...SAME_IN_EVERY_ERA] : [0x00, ...SAME_IN_EVERY_ERA];
+    if ($p2sh || array_diff($ops, $same) || node_longest_push($sig . $pub) > 520
         || in_array($expect, BEFORE_GENESIS_LIMITS, true)) {
       $left['a coin from before Genesis']++;
       continue;
@@ -155,6 +160,11 @@ foreach ($tests as $t) {
     continue;
   }
   if (in_array($expect, V1_OR_POLICY, true)) { $left["a result only version 1's rules or relay policy give"]++; continue; }
+  if (!in_array('DISCOURAGE_UPGRADABLE_NOPS', $flags, true)
+      && array_intersect(UPGRADABLE_NOPS, [...node_opcodes($sig), ...node_opcodes($pub)])) {
+    $left['consensus alone, with a NOP relay policy refuses']++;
+    continue;
+  }
 
   $credit = new BsvTx(1, [['txid' => str_repeat("\x00", 32), 'vout' => 0xffffffff, 'script' => "\x00\x00",
     'sequence' => 0xffffffff]], [['value' => $amount, 'script' => $pub]], 0);
