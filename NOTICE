@@ -31,11 +31,11 @@ under the ISC licence, whose notices are preserved in each of the three files
 as required.
 
 NOT derived from, and NOT licensed under, the Open BSV License. No code or text
-from any Open BSV Licensed work is included in this repository. The @bsv/sdk
-package is run only by some tools in tools/ and covenant/, directly or, as
-tools/acid-record.mjs does, through grafverse's modules, all of them working
-with BSV, which is use on BSV; the older ones are being moved onto this
-repository's own code. The package is neither redistributed nor vendored here.
+from any Open BSV Licensed work is included in this repository, and nothing in
+it runs or loads the @bsv/sdk package (tools/verify-no-sdk.mjs checks). The
+frozen vectors made with it (server/wallet/bsv/) are its output, not its code:
+a measure of compatibility with the apps that shipped on it, never of
+correctness. The package is neither redistributed nor vendored here.
 
 ────────────────────────────────────────────────────────────────────────────────
 PUBLIC DOMAIN CARVE-OUT

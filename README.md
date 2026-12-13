@@ -226,6 +226,7 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `tools/hash.mjs` | the O(1) comparison hash |
 | `tools/interpreter.mjs` | **the interpreter.** 0.1.3 semantics, arbitrary-precision integers, no build step |
 | `tools/verify.mjs` | `node tools/verify.mjs` → runs the vectors against our interpreter |
+| `tools/verify-no-sdk.mjs` | `node tools/verify-no-sdk.mjs` → nothing in this repository loads `@bsv/sdk`, or grafverse's code that does: an import, a require, a dynamic import or a script tag that reaches either fails it, in any tracked code file. Each pattern first catches a planted example |
 | `tools/fuzz.mjs` | `node tools/fuzz.mjs` → **differential fuzzing** against an independent BSV interpreter, the `SV` set: scripts nobody curated, from the opcodes 0.1.3 and BSV agree on, give both the same answer (`SEED`, `N` choose the run) |
 | `tools/serialize.mjs` | chunks ⇄ bytes, including the two-byte space. ⚠ `@bsv/sdk`'s `LockingScript` cannot represent a two-byte opcode, so this had to exist regardless of any licence question |
 | `tools/transcode.mjs` | **BSV numbering → jetmora numbering.** ⚠ Not optional — see below |
@@ -286,9 +287,8 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `server/verify-bip39.php`, `server/verify-signers.php`, `server/verify-isolation.php` | `php server/verify-bip39.php` and the others → what the wallet's two sides share and where they part: BIP-39 by the official vectors, the signing path for each scheme checked by the append rule's own verifier, and the chain boundary checked rather than trusted |
 
 ⚠ **Licence position.** Expected results are derived from **Bitcoin 0.1.3, which is MIT/X11**.
-Some tools in `tools/` and `covenant/` still run `@bsv/sdk` (Open BSV Licence), directly or, as `tools/acid-record.mjs`
-does, through grafverse's modules, all of them working with BSV, which is use on BSV; the older ones are being moved
-onto this repository's own code. Nothing in `vectors/core.json`
+Nothing in this repository runs or loads `@bsv/sdk` (Open BSV Licence), or grafverse's code, whose modules load it:
+`node tools/verify-no-sdk.mjs` checks every code file. Nothing in `vectors/core.json`
 is derived from BSV-licensed software. `server/verify-sv-node.php`, `basic/test/unbasic-sv-1.2-beta.mjs` and
 `basic/test/every-sv-opcode.mjs` read the BSV node's own files (`script_tests.json`, `sighash.json`, `opcodes.h`,
 `interpreter.cpp`) only when given their paths: none of them is kept in this repository.
