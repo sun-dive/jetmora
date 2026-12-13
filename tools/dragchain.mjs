@@ -36,14 +36,12 @@ console.error(`\n⛔ dragchain built LOG ROWS and they were called a covenant ch
 process.exit(2)
 
 const BASE = process.env.THREADS ?? 'http://127.0.0.1:8787/threads.php'
-const MINT = process.env.BASIC ?? '/home/sundive/Documents/GitHub/grafverse/mint'
 const hex = b => Buffer.from(b).toString('hex')
 const unhex = h => [...Buffer.from(h, 'hex')]
 const sha = b => [...createHash('sha256').update(Buffer.from(b)).digest()]
 
-const P = await import(`${MINT}/src/racerPhysics.ts`)
-const SH = await import(`${MINT}/src/shell.ts`)
-const T = await import(`${MINT}/src/racerTick.ts`)
+// ⚠ Its physics (P, SH, T) came from grafverse's racerPhysics.ts, shell.ts and racerTick.ts, whose modules load
+//   @bsv/sdk; they are no longer imported. A revival takes the physics from code that loads none of it.
 const R = P.ONE_RACE_REGS, S = 2 ** 32
 const QUARTER = Math.round(402.336 * S)
 
