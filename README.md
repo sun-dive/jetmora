@@ -16,6 +16,10 @@ Each vector carries a **result hash**, so comparison is O(1) regardless of the w
 H(result) = sha256( for each stack item: varint(len) ‖ bytes )
 ```
 
+**The file only moves forward.** A new version keeps every vector the last one had (a vector may be corrected, never
+removed), its number is the last one's plus one, and the file's own `history` says what it changed. Nothing is reset:
+every earlier version is in that history, and in git (`tools/vectors-file.mjs`).
+
 ## The three oracle classes
 
 | `bsv` | BSV is the oracle: the vectors where 0.1.3 and BSV agree, and the `SV` set's own in BSV numbering, most of them judged on mainnet. **The `SV` set reproduces every one, and the BSV node's own tests and mainnet grade it** (`server/verify-sv.php`, `server/verify-sv-node.php`) |
@@ -243,7 +247,8 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `tools/secp256k1.mjs` | secp256k1 verification over a digest by `server/secp256k1.php`'s rules, no dependencies: the curve a page can load (`tools/ecdsa.mjs` goes through node:crypto) |
 | `tools/verify-judge.mjs` | `node tools/verify-judge.mjs [--browser]` → the judge, its preimage and its crypto held to the PHP tick for tick: `verify-tip.php`'s ticks, `verify-wired.php`'s counter, random ticks, the lock's declaration (another version, none, one not served), the preimage's field words on real ticks, bytes `CovenantEntry::decode` refuses (no verdict on either side), and mutants that must be caught. `--browser` runs the judge in headless Chromium too. Its PHP side is `tools/judge-run.php` |
 | `tools/preimage-check.mjs` | `node tools/preimage-check.mjs` → an entry's preimage is byte-identical to a transaction's, as the BSV wallet's own `BsvSighash` makes it (`server/wallet/bsv/transaction.php`, graded by BIP143's own worked examples and the BSV node's `sighash.json`) |
-| `tools/emit.mjs` | `node tools/emit.mjs` → writes `vectors/core.json` |
+| `tools/emit.mjs` | `node tools/emit.mjs "what changed"` → the hand-derived vectors (`tools/vectors.mjs`) into `vectors/core.json` as its next version, every vector made elsewhere kept; with nothing changed, nothing is written |
+| `tools/vectors-file.mjs` | `vectors/core.json`, written only forward: a new version keeps every vector the last one had, its number goes up by one, and its `history` entry says what changed. The one way to write a new version |
 | `basic/basic-jf.mjs` | **the jetForth BASIC compiler**, 0.7: BASIC to jetForth, served at `/basic.html`. `VERSION JF 3` compiles to the lock's declaration, `VER JF 3`, the script's first five bytes. `compileCovenant` lays a thread's covenant down: its DIM state at its head, each field one push of any width the interpreter's memory holds, rules 1 to 4 written for it, the declaration carried into every successor. `INPUT` names what each tick carries, pushed after the owner's signature and key, each checked for the size it says. A program may check a signature, `ED25519SIG(sig, pub, msg)`, as the frame checks the owner's |
 | `basic/unbasic-jf.mjs` | **the decompiler, a view over any jetForth**, whoever wrote it: this compiler, an earlier version, or a person. Symbolic execution on a stack of expressions, as grafverse's Bitcoin reader: byte strings as two cells, memory as variables and as what words wrote there (rebuilt as `CAT` and `REPLACE`), the tick's pushes as `in0`, `in1`…, a covenant's head pushes as its `DIM` fields, a value used twice given a name. What it cannot model stops the reading, by name. A covenant or a program laid out as this compiler writes one reads back to BASIC that compiles to the same bytes; any other script reads as what it computes. A script that declares no version, or another one, is not read |
 | `basic/code-thread.bas` | **the covenant of jetmora's own code thread**. A release is a thread of its own: each tick, signed by the release key, carries one part of the code archive and the engine revision; the successor keeps that part's SHA-256 and the revision. It holds no key: the genesis state is given when the thread is made |

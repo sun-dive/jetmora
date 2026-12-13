@@ -1,8 +1,25 @@
 {
   "spec": "jetmora-conformance",
-  "version": 2,
+  "version": 3,
   "basis": "Bitcoin 0.1.3 (MIT) — github.com/trottier/original-bitcoin src/script.cpp",
   "note": "Expected results are hand-derived from the 0.1.3 source. oracle=bsv can be confirmed by an independent BSV interpreter; oracle=013 CANNOT (BSV differs); oracle=jetmora is our own decision.",
+  "history": [
+    {
+      "version": 1,
+      "date": "2026-08-24",
+      "changes": "The first vectors: expected results hand-derived from the Bitcoin 0.1.3 source, in three oracle classes (bsv, 013, jetmora). 58 at first; 21 more went in under the same number, to 14 Sept, so it ended with 79."
+    },
+    {
+      "version": 2,
+      "date": "2026-12-10",
+      "changes": "A spend vector carries its transaction, input, amount and lock, and a vector in BSV numbering says so. 18 bsv vectors from version 2 spends the network accepted or refused: BRC-226 spends, SPLIT, NUM2BIN, BIN2NUM and CODESEPARATOR."
+    },
+    {
+      "version": 3,
+      "date": "2026-12-13",
+      "changes": "53 vectors went in under version 2, each of which should have been a new version: the 1.1 beta test covenant spends (8, 10 Dec), 35 opcode cases (12 Dec) and 10 number-shift cases (13 Dec), all judged on mainnet. They are version 3, with this history, which each new version adds to. A new version keeps every vector the last one had."
+    }
+  ],
   "vectors": [
     {
       "id": "num.zero",
