@@ -118,6 +118,13 @@ final class InterpreterSV
     return self::toInt($b);
   }
   private function pushInt(GMP $v): void { $this->push(self::fromInt($v)); }
+  /** The result of ADD, SUB, MUL, 1ADD, 1SUB or 2MUL: as the node, no longer than the longest number. */
+  private function pushResult(GMP $v): void
+  {
+    $b = self::fromInt($v);
+    if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('script number overflow: a result longer than 10,000 bytes (relay policy)');
+    $this->push($b);
+  }
   private function executing(): bool {
     foreach ($this->cond as $c) if (!$c[0]) return false;
     return true;
@@ -319,7 +326,11 @@ final class InterpreterSV
         }
         $this->push($raw . str_repeat("\x00", $n - strlen($raw) - 1) . $sign); return;
       }
-      case 0x81: $this->push(self::fromInt(self::toInt($this->pop()))); return;   // OP_BIN2NUM: the minimal form
+      case 0x81: {                                                            // OP_BIN2NUM: the minimal form, a number
+        $b = self::fromInt(self::toInt($this->pop()));
+        if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('OP_BIN2NUM: a number longer than 10,000 bytes (relay policy)');
+        $this->push($b); return;
+      }
       case 0x82: $this->need(1);                                              // OP_SIZE
         $this->pushInt(gmp_init(strlen($this->stack[count($this->stack) - 1]))); return;
 
@@ -350,18 +361,18 @@ final class InterpreterSV
       }
 
       // ── arithmetic ────────────────────────────────────────────────────────────────────────────────
-      case 0x8b: $this->pushInt(gmp_add($this->popInt(), 1)); return;          // OP_1ADD
-      case 0x8c: $this->pushInt(gmp_sub($this->popInt(), 1)); return;          // OP_1SUB
-      case 0x8d: $this->pushInt(gmp_mul($this->popInt(), 2)); return;          // OP_2MUL
+      case 0x8b: $this->pushResult(gmp_add($this->popInt(), 1)); return;       // OP_1ADD
+      case 0x8c: $this->pushResult(gmp_sub($this->popInt(), 1)); return;       // OP_1SUB
+      case 0x8d: $this->pushResult(gmp_mul($this->popInt(), 2)); return;       // OP_2MUL
       case 0x8e: $this->pushInt(self::divTrunc($this->popInt(), gmp_init(2))); return;  // OP_2DIV
       case 0x8f: $this->pushInt(gmp_neg($this->popInt())); return;            // OP_NEGATE
       case 0x90: $this->pushInt(gmp_abs($this->popInt())); return;            // OP_ABS
       case 0x91: $this->push(self::toBool($this->pop()) ? '' : "\x01"); return;   // OP_NOT
       case 0x92: $this->push(self::toBool($this->pop()) ? "\x01" : ''); return;   // OP_0NOTEQUAL
 
-      case 0x93: { $b = $this->popInt(); $a = $this->popInt(); $this->pushInt(gmp_add($a, $b)); return; }
-      case 0x94: { $b = $this->popInt(); $a = $this->popInt(); $this->pushInt(gmp_sub($a, $b)); return; }
-      case 0x95: { $b = $this->popInt(); $a = $this->popInt(); $this->pushInt(gmp_mul($a, $b)); return; }
+      case 0x93: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(gmp_add($a, $b)); return; }
+      case 0x94: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(gmp_sub($a, $b)); return; }
+      case 0x95: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(gmp_mul($a, $b)); return; }
       case 0x96: {                                                            // OP_DIV
         $b = $this->popInt(); $a = $this->popInt();
         if (gmp_sign($b) === 0) throw new SvScriptError('division by zero');
@@ -481,7 +492,12 @@ final class InterpreterSV
         // x times or divided by 2ⁿ; the division truncates toward zero, as OP_DIV and OP_2DIV do
         $n = $this->popInt(); $x = $this->popInt();
         if (gmp_sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
-        if (gmp_sign($x) === 0) { $this->push(''); return; }
+        if (gmp_sign($x) === 0) {
+          // as the node, which first adds the shift's whole bytes to the number's size (none for 0)
+          if ($op === 0xb6 && gmp_cmp(gmp_div_q($n, 8), self::MAX_NUM_BYTES) > 0)
+            throw new SvScriptError('OP_LSHIFTNUM: a number longer than 10,000 bytes (relay policy)');
+          $this->push(''); return;
+        }
         $bits = strlen(gmp_strval(gmp_abs($x), 2));
         if ($op === 0xb7) {
           $this->pushInt(gmp_cmp($n, $bits) >= 0 ? gmp_init(0) : gmp_div_q($x, gmp_pow(2, gmp_intval($n))));
