@@ -8,14 +8,17 @@
 // ⚠⚠ DRY RUN BY DEFAULT. Nothing is broadcast without `--send`, and even then the fee rate is checked
 //    against the project's policy first and the transaction is refused if it is wrong.
 //
-//   node tools/broadcast.mjs address            → the address to fund
-//   node tools/broadcast.mjs status             → what that address holds
+//   node tools/broadcast.mjs address            → the key's P2PKH script, to fund
+//   node tools/broadcast.mjs status             → what it holds
 //   node tools/broadcast.mjs anchor <root> <n>  → build and show; add --send to broadcast
+//
+// The anchor is built and signed by jetmora's own wallet (tools/anchor.mjs). ⚠ jetmora's wallet makes no base58
+// address (its guard for §2c-i, so that no jetmora address can pass for a Bitcoin one), so the key is funded by its
+// P2PKH script, and its coins are found by that script's hash.
 import { readFileSync, existsSync, writeFileSync } from 'node:fs'
-import { anchorLock, pushDropUnlock, decodeAnchor, buildAnchor, FEE_PER_KB } from './anchor.mjs'
+import { decodeAnchor, buildAnchor, keyOf, FEE_PER_KB } from './anchor.mjs'
+import { sha256 } from './sha256.mjs'
 
-const SDK = process.env.BSV_SDK ?? '@bsv/sdk'
-const { PrivateKey, P2PKH, Transaction, SatoshisPerKilobyte, Script } = await import(SDK)
 const WOC = 'https://api.whatsonchain.com/v1/bsv/main'
 // ⚠⚠ THE ONLY DURABLE FACT IS THE FIRST ANCHOR'S TXID. Everything else is derived by WALKING THE
 //    CHAIN: anchor n+1 is whatever spent anchor n's output 0, and the tip is the one still unspent.
@@ -31,13 +34,13 @@ if (!wif) {
                 `    read -s JETMORA_WIF && export JETMORA_WIF\n`)
   process.exit(1)
 }
-let priv
-try { priv = PrivateKey.fromWif(wif) } catch { console.error('⚠ JETMORA_WIF is not a valid WIF'); process.exit(1) }
-const pub = priv.toPublicKey()
-const address = pub.toAddress()
+let key
+try { key = keyOf(wif) } catch { console.error('⚠ JETMORA_WIF is not a valid WIF'); process.exit(1) }
+// ⚠ WhatsOnChain wants the script's SHA-256 with its bytes reversed (measured 13 Dec: the other order finds nothing)
+const scriptHash = Buffer.from(sha256(Uint8Array.from(Buffer.from(key.p2pkh, 'hex')))).reverse().toString('hex')
 
 const woc = async p => { const r = await fetch(WOC + p); if (!r.ok) throw new Error(`WoC ${r.status} on ${p}`); return r.json() }
-const utxos = async () => woc(`/address/${address}/unspent`)
+const utxos = async () => woc(`/script/${scriptHash}/unspent`)
 const hexOf = b => Buffer.from(b).toString('hex')
 const firstTxid = () => existsSync(FIRST) ? readFileSync(FIRST, 'utf8').trim() : (process.env.JETMORA_ANCHOR0 ?? null)
 const rememberFirst = t => { if (!existsSync(FIRST)) writeFileSync(FIRST, t + '\n') }
@@ -68,7 +71,8 @@ const [cmd, ...rest] = process.argv.slice(2)
 const send = rest.includes('--send')
 
 if (cmd === 'address') {
-  console.log(`\n  fund this address:  ${address}`)
+  console.log(`\n  fund this key by paying to its P2PKH script:  ${key.p2pkh}`)
+  console.log(`  its public key hash:                          ${key.p2pkh.slice(6, 46)}`)
   console.log(`  ⚠ a few thousand satoshis is plenty — an anchor costs ~41 sat\n`)
   process.exit(0)
 }
@@ -76,7 +80,7 @@ if (cmd === 'address') {
 if (cmd === 'status') {
   const u = await utxos()
   const total = u.reduce((s, x) => s + x.value, 0)
-  console.log(`\n  ${address}`)
+  console.log(`\n  the key's P2PKH script  ${key.p2pkh}`)
   console.log(`  ${u.length} utxo${u.length === 1 ? '' : 's'}, ${total} sat total`)
   for (const x of u.slice(0, 8)) console.log(`    ${x.tx_hash.slice(0,20)}…:${x.tx_pos}  ${x.value} sat`)
   const chain = await walkChain()
@@ -103,9 +107,9 @@ const root = [...Buffer.from(rootHex, 'hex')]
 const chain = await walkChain()
 const prev = chain.at(-1) ?? null
 const u = await utxos()
-if (!u.length) { console.error(`⚠ no funds at ${address} — run \`address\` and send a few thousand sat`); process.exit(1) }
+if (!u.length) { console.error('⚠ no funds for this key — run `address` and send a few thousand sat to its P2PKH script'); process.exit(1) }
 
-const srcOf = async txid => Transaction.fromHex(await (await fetch(`${WOC}/tx/${txid}/hex`)).text())
+const srcOf = async txid => (await (await fetch(`${WOC}/tx/${txid}/hex`)).text()).trim()
 
 // fund from the largest utxo that is not the previous anchor's 1-sat output
 const fundUtxo = u.filter(x => !(prev && x.tx_hash === prev.txid && x.tx_pos === prev.vout))
@@ -114,19 +118,17 @@ if (!fundUtxo) { console.error('⚠ no funding utxo besides the previous anchor'
 
 // ★ ONE implementation, in anchor.mjs, exercised by tools/anchor-chain-test.mjs. This file used to
 //   carry its own copy; they disagreed, and the copy here was the only one that worked.
-const { tx } = await buildAnchor({
-  key: priv, root, treeSize,
-  prev: prev ? { sourceTransaction: await srcOf(prev.txid), vout: prev.vout } : null,
-  funding: { sourceTransaction: await srcOf(fundUtxo.tx_hash), vout: fundUtxo.tx_pos },
+const a = buildAnchor({
+  key: wif, root, treeSize,
+  prev: prev ? { tx: await srcOf(prev.txid), vout: prev.vout } : null,
+  funding: { tx: await srcOf(fundUtxo.tx_hash), vout: fundUtxo.tx_pos },
 })
 
 // ⚠⚠ MEASURE THE FEE BY SERIALIZING THE SIGNED TRANSACTION. Never hand-count, and never trust the
 //    figure computed before signing — this project has been bitten by a stale serialization before.
-const raw = tx.toHex()
+const raw = a.hex
 const bytes = raw.length / 2
-const inSats = tx.inputs.reduce((s, x) => s + (x.sourceTransaction?.outputs[x.sourceOutputIndex]?.satoshis ?? 0), 0)
-const outSats = tx.outputs.reduce((s, o) => s + (o.satoshis ?? 0), 0)
-const fee = inSats - outSats
+const fee = a.inSats - a.outSats
 const rate = fee / bytes * 1000
 
 console.log(`\n  ── anchor ${chain.length} ──\n`)
@@ -136,9 +138,9 @@ console.log(`  spends      ${prev ? `anchor ${chain.length - 1} (${prev.txid.sli
 console.log(`  funding     ${fundUtxo.tx_hash.slice(0,20)}…:${fundUtxo.tx_pos}  ${fundUtxo.value} sat`)
 console.log(`  size        ${bytes} B`)
 console.log(`  fee         ${fee} sat  ⇒  ${rate.toFixed(1)} sat/KB`)
-console.log(`  txid        ${tx.id('hex')}`)
+console.log(`  txid        ${a.txid}`)
 // ⚠ the commitment must be readable back off the output, or the anchor is useless
-const back = decodeAnchor(tx.outputs[0].lockingScript.toHex())
+const back = decodeAnchor(Buffer.from(a.lock).toString('hex'))
 console.log(`  readable    ${back && back.root === rootHex && back.treeSize === treeSize ? 'yes — root and size decode correctly' : '⚠ NO'}`)
 
 // ⚠⚠ FEE POLICY GUARD. 100 sat/KB is the project's rate; a transaction below the floor will not relay

@@ -121,17 +121,22 @@ a limitation that isn't there.
 
 ## Anchoring
 
-`tools/anchor.mjs` builds the anchor; `tools/broadcast.mjs` sends it.
+`tools/anchor.mjs` builds the anchor, signed by jetmora's own BSV wallet (`tools/anchor-tx.php`, `server/wallet/bsv/`);
+`tools/broadcast.mjs` sends it. `node tools/anchor-chain-test.mjs` builds an anchor over the one before it, offline,
+and the `SV` set judges every spend: the link, the funding, and a different key's anchor refusing the same unlock.
 
 ⚠⚠ **The key is never asked for, never stored, and never passed as an argument** — arguments appear in
-`ps`, the environment does not:
+`ps`, the environment does not. It reaches the wallet on stdin:
 
 ```
 read -s JETMORA_WIF && export JETMORA_WIF
-node tools/broadcast.mjs address            # the address to fund
+node tools/broadcast.mjs address            # the key's P2PKH script, to fund
 node tools/broadcast.mjs status             # what it holds
 node tools/broadcast.mjs anchor <root> <n>  # build and show — add --send to broadcast
 ```
+
+⚠ jetmora's wallet makes no base58 address (its guard for §2c-i), so the key is funded by its P2PKH script, and its
+coins are found by that script's hash.
 
 ★ **Use a dedicated key.** The anchor chain's key becomes the thread service's identity: it signs every anchor,
 forever. Mixing that with a spending wallet is poor hygiene.
