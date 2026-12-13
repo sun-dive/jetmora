@@ -1,6 +1,11 @@
 # The anchor covenant
 
-**Written in Bitcoin BASIC, compiled by the untouched live compiler, and read back through `unbasic`.**
+**Written in Bitcoin BASIC** (`covenant/anchorSrc.mjs`). Nothing minted.
+
+⚠ **Its tools are retired (13 Dec 2026).** They compiled, minted, forked and read it with grafverse's compiler and
+`@bsv/sdk`, and nothing in jetmora runs the SDK. They stay in git history, last at `59dac82`. When this work resumes,
+jetmora's own compiler compiles it, jetmora's own wallet builds its transactions, and the `SV` set judges them. The
+design below stands.
 
 ⚠ **Licence boundary.** An anchor IS a BSV transaction, so building it with the Open BSV v6 BASIC
 compiler is use *on* BSV. The compiler stays in `grafverse` and is never edited or rebuilt from here;
@@ -66,10 +71,8 @@ ended in a byte ≥ 0x80. ★ The fix is also **24 B smaller**: the bug was spen
 
 ## Running it
 
-```
-npx tsx covenant/compile.mts      # sizes
-npx tsx covenant/read-back.mts    # ⚠ the listing — read this before minting anything
-```
+Retired with its tools (see the top). They ran as `npx tsx covenant/compile.mts` (the sizes) and
+`npx tsx covenant/read-back.mts` (the listing, to read before minting anything).
 
 ---
 
