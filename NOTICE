@@ -32,8 +32,9 @@ as required.
 
 NOT derived from, and NOT licensed under, the Open BSV License. No code or text
 from any Open BSV Licensed work is included in this repository. The @bsv/sdk
-package is run only by some older tools in tools/ and covenant/, all of them
-working with BSV, which is use on BSV; they are being moved onto this
+package is run only by some tools in tools/ and covenant/, directly or, as
+tools/acid-record.mjs does, through grafverse's modules, all of them working
+with BSV, which is use on BSV; the older ones are being moved onto this
 repository's own code. The package is neither redistributed nor vendored here.
 
 ────────────────────────────────────────────────────────────────────────────────

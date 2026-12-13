@@ -85,27 +85,25 @@ putting these in the free single-byte range rather than the two-byte space costs
 
 ## ★★★ The acid test
 
-`node --experimental-strip-types tools/acid.mjs`
+`node tools/acid.mjs`
 
 A real covenant — 212 lines of BASIC, the physics of a slot car, **3,669 bytes and 2,179 opcodes** —
-compiled once and executed on **three independent implementations**:
+compiled once, by `basic/basic-sv.mjs` to the bytes grafverse's compiler gives, and executed on **three independent
+implementations**:
 
-| an independent BSV Script interpreter | on BSV-numbered bytes |
+| the `SV` set | on BSV-numbered bytes, graded by the BSV node's own tests and mainnet |
 | ours | the same program transcoded to jetmora numbering, 44 opcodes renumbered |
-| ★ the JavaScript reference | **not a Script interpreter at all** |
+| ★ the JavaScript reference | **not a Script interpreter at all**: its answers recorded from grafverse (`tools/acid-lane.json`) |
 
 **15 of 15 agree. The reference agrees on all 10 that produced output.**
-
-⚠ **The BSV interpreter in that run is `@bsv/sdk`'s, which is not reliable:** until `acid.mjs` runs the `SV` set in
-its place, what it agrees with is not evidence.
 
 ★ The other five are lifted-throttle cases, where the covenant refuses — and **both interpreters refuse
 identically.** Agreement on a refusal is still agreement, and it is what identified a harness bug
 earlier rather than letting it look like a divergence between implementations.
 
 ⇒ This is the claim executed against real work rather than a toy: **H(source) · H(input) → H(output)**,
-run anywhere, same answer. The three paths share nothing — different opcode numbers, different
-serializers, different interpreters, written years apart by different hands.
+run anywhere, same answer. The three paths share no code: different opcode numbers, different serializers,
+different interpreters, and a reference that is not an interpreter at all.
 
 ## The server
 
@@ -226,7 +224,8 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `tools/fuzz.mjs` | `node tools/fuzz.mjs` → **differential fuzzing** against an independent BSV interpreter, the `SV` set: scripts nobody curated, from the opcodes 0.1.3 and BSV agree on, give both the same answer (`SEED`, `N` choose the run) |
 | `tools/serialize.mjs` | chunks ⇄ bytes, including the two-byte space. ⚠ `@bsv/sdk`'s `LockingScript` cannot represent a two-byte opcode, so this had to exist regardless of any licence question |
 | `tools/transcode.mjs` | **BSV numbering → jetmora numbering.** ⚠ Not optional — see below |
-| `tools/acid.mjs` | **the acid test** — a real covenant on three implementations. ⚠ One of them `@bsv/sdk`'s: see *The acid test* |
+| `tools/acid.mjs` | **the acid test** — a real covenant on three implementations: the `SV` set, ours, and the JavaScript reference. See *The acid test* |
+| `tools/acid-record.mjs`, `tools/acid-lane.json` | what the acid test takes from grafverse's lane, recorded once (`node --experimental-strip-types tools/acid-record.mjs`): its BASIC, inputs and constants, the bytes grafverse's compiler gives it, and the JavaScript reference's 15 answers. grafverse is run, never edited |
 | `tools/crosscompile.mjs` | `node tools/crosscompile.mjs` → compiles BASIC once, with `basic/basic-sv.mjs`, runs it both ways, as BSV bytes on the `SV` set and transcoded to jetmora numbering on ours, and requires one answer |
 | `tools/ecdsa.mjs` | secp256k1 verification through node's own crypto (`node:crypto`), so for node only: a page loads `tools/secp256k1.mjs`. ⚠ Takes the **raw preimage**: see the contract note in the file |
 | `tools/ed25519.mjs`, `tools/sha512.mjs` | Ed25519 verification by libsodium 1.0.22's rules, as `server/ed25519.php`'s, and the SHA-512 it hashes with. No dependencies, synchronous: the same code in a page and in node. `node tools/verify-ed25519.mjs` holds it to the PHP, case by case |
@@ -282,8 +281,9 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `server/verify-bip39.php`, `server/verify-signers.php`, `server/verify-isolation.php` | `php server/verify-bip39.php` and the others → what the wallet's two sides share and where they part: BIP-39 by the official vectors, the signing path for each scheme checked by the append rule's own verifier, and the chain boundary checked rather than trusted |
 
 ⚠ **Licence position.** Expected results are derived from **Bitcoin 0.1.3, which is MIT/X11**.
-Some older tools in `tools/` and `covenant/` still run `@bsv/sdk` (Open BSV Licence), all of them working with BSV,
-which is use on BSV; they are being moved onto this repository's own code. Nothing in `vectors/core.json`
+Some tools in `tools/` and `covenant/` still run `@bsv/sdk` (Open BSV Licence), directly or, as `tools/acid-record.mjs`
+does, through grafverse's modules, all of them working with BSV, which is use on BSV; the older ones are being moved
+onto this repository's own code. Nothing in `vectors/core.json`
 is derived from BSV-licensed software. `server/verify-sv-node.php`, `basic/test/unbasic-sv-1.2-beta.mjs` and
 `basic/test/every-sv-opcode.mjs` read the BSV node's own files (`script_tests.json`, `sighash.json`, `opcodes.h`,
 `interpreter.cpp`) only when given their paths: none of them is kept in this repository.
