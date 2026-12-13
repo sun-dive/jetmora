@@ -1,6 +1,6 @@
 // © 2026 sun-dive — Apache License 2.0.
 // unbasic-sv.mjs against grafverse's decompiler at work: every script grafverse's own tests read, and the extras
-// (recorded in grafverse-corpus/unbasic-corpus.json.gz by record-unbasic.mjs), must read the same, line for line, with
+// (recorded in grafverse-corpus/unbasic-corpus.json.gz by record-unbasic.mjs, since retired), must read the same, line for line, with
 // the same stack, warnings and stop, and the same listing. Its opcode names must be the old library's table, and agree
 // with the SV interpreter's (server/ops-sv.php) wherever both name an opcode. fromBytes must give back every corpus
 // script from its bytes, and refuse a push that runs past the end.

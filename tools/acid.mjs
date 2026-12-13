@@ -7,7 +7,7 @@
 //   · ours (tools/interpreter.mjs), on the same program transcoded to jetmora numbering
 //   · the JavaScript reference, which is not a Script interpreter at all: its answers recorded from grafverse
 //
-// The lane, its constants and the reference's answers are grafverse's, recorded by tools/acid-record.mjs into
+// The lane, its constants and the reference's answers are grafverse's, recorded by tools/acid-record.mjs (since retired) into
 // tools/acid-lane.json. The compiler is this repository's own, basic/basic-sv.mjs (1.0), and must give the bytes
 // grafverse's compiler gave. Agreement across all three is evidence. Disagreement names which one is wrong.
 // ⇒ doc §2b: H(source) · H(input) → H(output). Run anywhere, same answer.

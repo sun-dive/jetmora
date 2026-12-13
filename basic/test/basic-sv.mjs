@@ -1,6 +1,6 @@
 // © 2026 sun-dive — Apache License 2.0.
 // basic-sv.mjs against grafverse's BASIC 1.0 at work: every program grafverse's own tests compile (recorded in
-// grafverse-corpus/corpus.json.gz by record.mjs) must give the same script, byte for byte, the same stack model, the
+// grafverse-corpus/corpus.json.gz by record.mjs, since retired) must give the same script, byte for byte, the same stack model, the
 // same assigned names and unroll count, or the same refusal, word for word. And basic-sv's opcode numbers must be
 // the SV interpreter's (server/ops-sv.php).
 //   node basic/test/basic-sv.mjs
