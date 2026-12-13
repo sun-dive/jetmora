@@ -1,10 +1,11 @@
 // © 2026 sun-dive. Business Source License 1.1 — see LICENSE.  JETMORA CONFORMANCE VECTORS — the specification itself.
 // ⚠ Expected results are HAND-DERIVED from Bitcoin 0.1.3's script.cpp, never computed by our own
-// evaluator (that would be circular). `crosscheck.mjs` confirms the BSV-agreeing subset independently.
+// evaluator (that would be circular). `server/verify-sv.php` confirms the BSV-agreeing subset with the SV set, which
+// the BSV node's own tests and mainnet grade.
 //
 // oracle field:
-//   'bsv'    — 0.1.3 and BSV agree; @bsv/sdk can confirm it
-//   '013'    — ⚠ 0.1.3 ONLY. BSV differs. @bsv/sdk is NOT an oracle here.
+//   'bsv'    — 0.1.3 and BSV agree; BSV is the oracle
+//   '013'    — ⚠ 0.1.3 ONLY. BSV differs. BSV is NOT an oracle here.
 //   'jetmora'— our own decision, no external oracle exists
 // ── ⚠⚠⚠ ISOLATED ON PURPOSE — THIS FILE IMPORTS NOTHING ──────────────────────────────────────────────
 // The vectors are the ONE thing that crosses the set boundary (gaps §10.9): `BT`, `SV` and `JF` live in

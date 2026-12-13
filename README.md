@@ -58,11 +58,8 @@ It found two real defects on its first run, neither of which any curated vector 
 - **Unbalanced `OP_IF`.** 0.1.3 has no end-of-script balance check at all; it simply returns
   `CastToBool(stack.back())`. Ours failed, having imported a modern rule by habit.
 
-⇒ **16,000 generated scripts across four seeds now diverge zero times** on the shared subset.
-
-⚠ **The second implementation in that run is `@bsv/sdk`'s interpreter, which is not reliable:** a test that relies on
-it may give a false result. The two defects stand on 0.1.3's source; the zero divergences are not evidence until
-`fuzz.mjs` runs against the `SV` set.
+⇒ **16,000 generated scripts across four seeds diverge zero times** on the shared subset, against the `SV` set:
+about 1,590 of each 4,000 run to the end with the same stack on both, and both refuse the rest.
 
 ## ⚠⚠ Why transcoding is not optional
 
@@ -222,11 +219,11 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `tools/hash.mjs` | the O(1) comparison hash |
 | `tools/interpreter.mjs` | **the interpreter.** 0.1.3 semantics, arbitrary-precision integers, no build step |
 | `tools/verify.mjs` | `node tools/verify.mjs` → runs the vectors against our interpreter |
-| `tools/fuzz.mjs` | `node tools/fuzz.mjs` → **differential fuzzing** against an independent BSV interpreter. ⚠ Today `@bsv/sdk`'s, which is not reliable: not evidence until it runs against the `SV` set |
+| `tools/fuzz.mjs` | `node tools/fuzz.mjs` → **differential fuzzing** against an independent BSV interpreter, the `SV` set: scripts nobody curated, from the opcodes 0.1.3 and BSV agree on, give both the same answer (`SEED`, `N` choose the run) |
 | `tools/serialize.mjs` | chunks ⇄ bytes, including the two-byte space. ⚠ `@bsv/sdk`'s `LockingScript` cannot represent a two-byte opcode, so this had to exist regardless of any licence question |
 | `tools/transcode.mjs` | **BSV numbering → jetmora numbering.** ⚠ Not optional — see below |
 | `tools/acid.mjs` | **the acid test** — a real covenant on three implementations. ⚠ One of them `@bsv/sdk`'s: see *The acid test* |
-| `tools/crosscompile.mjs` | `node --experimental-strip-types tools/crosscompile.mjs` → compiles BASIC once, runs it both ways, requires one answer. ⚠ Its BSV way runs `@bsv/sdk`, which is not reliable: not evidence until it runs the `SV` set |
+| `tools/crosscompile.mjs` | `node tools/crosscompile.mjs` → compiles BASIC once, with `basic/basic-sv.mjs`, runs it both ways, as BSV bytes on the `SV` set and transcoded to jetmora numbering on ours, and requires one answer |
 | `tools/ecdsa.mjs` | secp256k1 verification through node's own crypto (`node:crypto`), so for node only: a page loads `tools/secp256k1.mjs`. ⚠ Takes the **raw preimage**: see the contract note in the file |
 | `tools/ed25519.mjs`, `tools/sha512.mjs` | Ed25519 verification by libsodium 1.0.22's rules, as `server/ed25519.php`'s, and the SHA-512 it hashes with. No dependencies, synchronous: the same code in a page and in node. `node tools/verify-ed25519.mjs` holds it to the PHP, case by case |
 | `tools/entry.mjs` | the entry — canonical serialization, ⚠ refuses non-minimal varints and trailing bytes |
@@ -245,9 +242,8 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `tools/sha1.mjs`, `tools/ripemd160.mjs` | SHA-1 and RIPEMD-160, no dependencies, synchronous |
 | `tools/secp256k1.mjs` | secp256k1 verification over a digest by `server/secp256k1.php`'s rules, no dependencies: the curve a page can load (`tools/ecdsa.mjs` goes through node:crypto) |
 | `tools/verify-judge.mjs` | `node tools/verify-judge.mjs [--browser]` → the judge, its preimage and its crypto held to the PHP tick for tick: `verify-tip.php`'s ticks, `verify-wired.php`'s counter, random ticks, the lock's declaration (another version, none, one not served), the preimage's field words on real ticks, bytes `CovenantEntry::decode` refuses (no verdict on either side), and mutants that must be caught. `--browser` runs the judge in headless Chromium too. Its PHP side is `tools/judge-run.php` |
-| `tools/preimage-check.mjs` | proves an entry's preimage is byte-identical to a transaction's. ⚠ The transaction's is `@bsv/sdk`'s, which is not reliable: not evidence until it is the wallet's own (`server/wallet/bsv/transaction.php`, graded by BIP143's own vectors) |
+| `tools/preimage-check.mjs` | `node tools/preimage-check.mjs` → an entry's preimage is byte-identical to a transaction's, as the BSV wallet's own `BsvSighash` makes it (`server/wallet/bsv/transaction.php`, graded by BIP143's own worked examples and the BSV node's `sighash.json`) |
 | `tools/emit.mjs` | `node tools/emit.mjs` → writes `vectors/core.json` |
-| `tools/crosscheck.mjs` | `node tools/crosscheck.mjs` → differential check of the `bsv` subset against `@bsv/sdk`. ⚠ The SDK is not reliable, so this is not evidence: `server/verify-sv.php` checks the `bsv` vectors against the `SV` set |
 | `basic/basic-jf.mjs` | **the jetForth BASIC compiler**, 0.7: BASIC to jetForth, served at `/basic.html`. `VERSION JF 3` compiles to the lock's declaration, `VER JF 3`, the script's first five bytes. `compileCovenant` lays a thread's covenant down: its DIM state at its head, each field one push of any width the interpreter's memory holds, rules 1 to 4 written for it, the declaration carried into every successor. `INPUT` names what each tick carries, pushed after the owner's signature and key, each checked for the size it says. A program may check a signature, `ED25519SIG(sig, pub, msg)`, as the frame checks the owner's |
 | `basic/unbasic-jf.mjs` | **the decompiler, a view over any jetForth**, whoever wrote it: this compiler, an earlier version, or a person. Symbolic execution on a stack of expressions, as grafverse's Bitcoin reader: byte strings as two cells, memory as variables and as what words wrote there (rebuilt as `CAT` and `REPLACE`), the tick's pushes as `in0`, `in1`…, a covenant's head pushes as its `DIM` fields, a value used twice given a name. What it cannot model stops the reading, by name. A covenant or a program laid out as this compiler writes one reads back to BASIC that compiles to the same bytes; any other script reads as what it computes. A script that declares no version, or another one, is not read |
 | `basic/code-thread.bas` | **the covenant of jetmora's own code thread**. A release is a thread of its own: each tick, signed by the release key, carries one part of the code archive and the engine revision; the successor keeps that part's SHA-256 and the revision. It holds no key: the genesis state is given when the thread is made |
@@ -281,8 +277,8 @@ WAX and BSV are stamped from foenjam, which holds those keys. `verify` prints dr
 | `server/verify-bip39.php`, `server/verify-signers.php`, `server/verify-isolation.php` | `php server/verify-bip39.php` and the others → what the wallet's two sides share and where they part: BIP-39 by the official vectors, the signing path for each scheme checked by the append rule's own verifier, and the chain boundary checked rather than trusted |
 
 ⚠ **Licence position.** Expected results are derived from **Bitcoin 0.1.3, which is MIT/X11**.
-`crosscheck.mjs` uses `@bsv/sdk` (Open BSV Licence) **solely to establish BSV compatibility** — that is
-use on BSV. It is not a jetmora interpreter and emits no jetmora code. Nothing in `vectors/core.json`
+Some older tools in `tools/` and `covenant/` still run `@bsv/sdk` (Open BSV Licence), all of them working with BSV,
+which is use on BSV; they are being moved onto this repository's own code. Nothing in `vectors/core.json`
 is derived from BSV-licensed software. `server/verify-sv-node.php`, `basic/test/unbasic-sv-1.2-beta.mjs` and
 `basic/test/every-sv-opcode.mjs` read the BSV node's own files (`script_tests.json`, `sighash.json`, `opcodes.h`,
 `interpreter.cpp`) only when given their paths: none of them is kept in this repository.

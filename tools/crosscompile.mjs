@@ -2,42 +2,32 @@
 //
 // THE PHASE-1 TEST: one program, two rails, one answer.
 //
-// Compiles BASIC with the existing BSV-targeted compiler, then runs the result BOTH ways —
-// as BSV bytes through an independent BSV interpreter, and transcoded to jetmora numbering
-// through ours — and requires the resulting stacks to be identical.
+// Compiles BASIC with jetmora's own BSV compiler, basic/basic-sv.mjs (1.0: the same bytes as grafverse's
+// mint/src/basic.ts, proved against it), then runs the result BOTH ways: as BSV bytes through the SV set
+// (server/interpreter-sv.php, graded by the BSV node's own tests and mainnet), and transcoded to jetmora numbering
+// through ours. The resulting stacks must be identical.
 //
-// ⚠ This does NOT modify the compiler. It imports it read-only. The compiler is live and is never
-//   edited (see the project's standing rule); jetmora supplies only a table, a serializer and a map.
+// ⚠ This does NOT modify the compiler. It imports it read-only: 1.0 is released and never edited, and jetmora
+//   supplies only a table, a serializer and a map.
 //
-//   BASIC=/path/to/grafverse/mint   BSV_SDK=/path/to/@bsv/sdk/dist/esm/mod.js   node tools/crosscompile.mjs
+//   node tools/crosscompile.mjs
+import { execFileSync } from 'node:child_process'
 import { evaluate } from './interpreter.mjs'
 import { serialize, disasm } from './serialize.mjs'
 import { bsvToJetmora, jetmoraOnly } from './transcode.mjs'
 import { stackHash } from './hash.mjs'
+import { compileBasic, compileState } from '../basic/basic-sv.mjs'
 
-const MINT = process.env.BASIC ?? '/home/sundive/Documents/GitHub/grafverse/mint'
-const SDK = process.env.BSV_SDK ?? '@bsv/sdk'
 const hex = b => Buffer.from(b).toString('hex')
+const SV = new URL('../server/interpreter-sv.php', import.meta.url).pathname
 
-let compileBasic, compileState, Spend, LockingScript, UnlockingScript
-try {
-  ;({ compileBasic, compileState } = await import(`${MINT}/src/basic.ts`))
-  ;({ Spend, LockingScript, UnlockingScript } = await import(SDK))
-} catch (e) {
-  console.log(`\nSKIPPED — needs the compiler and the BSV SDK.\n  ${String(e.message).split('\n')[0]}\n`)
-  process.exit(0)
-}
-
+/** A script run by the SV set: the stack it leaves, or it throws with the interpreter's reason. */
 function runBsv(bytes) {
-  const sp = new Spend({
-    sourceTXID: '00'.repeat(32), sourceOutputIndex: 0, sourceSatoshis: 1,
-    lockingScript: LockingScript.fromHex(hex(bytes)), transactionVersion: 2,
-    otherInputs: [], outputs: [], inputIndex: 0,
-    unlockingScript: UnlockingScript.fromHex(''), inputSequence: 0xffffffff, lockTime: 0,
-  })
-  let g = 0
-  while (sp.step() && ++g < 500000) {}
-  return sp.stack.map(hex)
+  const r = JSON.parse(execFileSync('php', ['-r', `require $argv[1];
+    try { echo json_encode(['stack' => array_map('bin2hex', (new InterpreterSV())->run(hex2bin($argv[2])))]); }
+    catch (Throwable $e) { echo json_encode(['error' => $e->getMessage()]); }`, SV, hex(bytes)]).toString())
+  if (r.error !== undefined) throw new Error(r.error)
+  return r.stack
 }
 
 const PROGRAMS = [

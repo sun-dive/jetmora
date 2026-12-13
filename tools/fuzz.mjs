@@ -1,6 +1,7 @@
 // © 2026 sun-dive. Business Source License 1.1 — see LICENSE.
 //
-// DIFFERENTIAL FUZZING against an independent BSV interpreter.
+// DIFFERENTIAL FUZZING against an independent BSV interpreter: the SV set (server/interpreter-sv.php), written apart
+// from tools/interpreter.mjs and graded by the BSV node's own tests and mainnet.
 // ⚠ The conformance vectors were hand-written and the interpreter was written to satisfy them. That is
 // circular on its own. This is not: it generates scripts nobody curated and compares two implementations.
 //
@@ -11,13 +12,11 @@
 //   AND/OR/XOR      — 0.1.3 zero-pads to the longer (MakeSameSize); BSV refuses unequal sizes
 //   IF/NOTIF/ELSE/ENDIF — 0.1.3 does not require balance at end of script; BSV does
 //   CHECKSIG family — needs a spend context
-// ⚠ LICENCE: @bsv/sdk is used to establish BSV compatibility, i.e. use on BSV. See NOTICE.
+import { execFileSync } from 'node:child_process'
 import { evaluate } from './interpreter.mjs'
 import { OP } from './ops.mjs'
 import { toNum } from './scriptnum.mjs'
 
-const SDK = process.env.BSV_SDK ?? '@bsv/sdk'
-const { Spend, LockingScript, UnlockingScript } = await import(SDK)
 const hex = b => Buffer.from(b).toString('hex')
 
 const SHARED = [
@@ -57,27 +56,25 @@ function genScript(len) {
   return s
 }
 
-function runBsv(script) {
-  try {
-    const sp = new Spend({
-      sourceTXID: '00'.repeat(32), sourceOutputIndex: 0, sourceSatoshis: 1,
-      lockingScript: LockingScript.fromHex(hex(script)), transactionVersion: 2,
-      otherInputs: [], outputs: [], inputIndex: 0,
-      unlockingScript: UnlockingScript.fromHex(''), inputSequence: 0xffffffff, lockTime: 0,
-    })
-    let g = 0
-    while (sp.step() && ++g < 200000) {}
-    return { ok: true, stack: sp.stack.map(hex) }
-  } catch (e) { return { ok: false, why: String(e.message ?? e).split('\n')[0] } }
+/** Every script run by the SV set, in one PHP process: { ok, stack } or { ok: false, why } each. */
+function runBsv(scripts) {
+  const php = `require $argv[1]; $out = [];
+    foreach (json_decode(stream_get_contents(STDIN), true) as $h) {
+      try { $out[] = ['ok' => true, 'stack' => array_map('bin2hex', (new InterpreterSV())->run(hex2bin($h)))]; }
+      catch (Throwable $e) { $out[] = ['ok' => false, 'why' => $e->getMessage()]; } }
+    echo json_encode($out);`
+  return JSON.parse(execFileSync('php', ['-r', php, new URL('../server/interpreter-sv.php', import.meta.url).pathname],
+    { input: JSON.stringify(scripts.map(hex)), maxBuffer: 1 << 28 }).toString())
 }
 
 const N = Number(process.env.N ?? 4000)
 let same = 0, bothFail = 0, diff = 0
 const cases = []
-for (let i = 0; i < N; i++) {
-  const script = genScript(2 + Math.floor(rnd() * 10))
+const scripts = Array.from({ length: N }, () => genScript(2 + Math.floor(rnd() * 10)))
+const bsv = runBsv(scripts)
+for (const [i, script] of scripts.entries()) {
   const mine = evaluate(script)
-  const theirs = runBsv(script)
+  const theirs = bsv[i]
   if (!mine.ok && !theirs.ok) { bothFail++; continue }
   if (mine.ok !== theirs.ok) {
     diff++
