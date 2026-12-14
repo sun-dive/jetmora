@@ -29,15 +29,15 @@ final class BsvSigner
    * ⚠⚠ `$compressed` TRAVELS WITH THE KEY, and that is not a detail: the same private key spends a
    *   DIFFERENT address compressed and uncompressed. ⇒ Importing a WIF and then defaulting to
    *   compressed would hand back an address holding nothing, for a key that is provably yours.
+   * The key is held as its 32 bytes, big-endian, as the curve takes it.
    */
-  private function __construct(private readonly GMP $d, private readonly bool $compressed = true) {}
+  private function __construct(#[\SensitiveParameter] private readonly string $d, private readonly bool $compressed = true) {}
 
   public static function fromPrivateKey(#[\SensitiveParameter] string $raw32, bool $compressed = true): self
   {
     if (strlen($raw32) !== 32) throw new BsvSignerError('a private key is 32 bytes');
-    $d = gmp_import($raw32, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-    if (gmp_cmp($d, 1) < 0) throw new BsvSignerError('private key out of range');
-    return new self($d, $compressed);
+    if ($raw32 === str_repeat("\x00", 32)) throw new BsvSignerError('private key out of range');
+    return new self($raw32, $compressed);
   }
 
   /** ★ From a written-down phrase. ⚠ BIP-32, not SLIP-0010 — see `bip32.php` for why they differ. */
@@ -62,8 +62,7 @@ final class BsvSigner
   /** ⚠ EXPORTS THE PRIVATE KEY. The caller is showing this to its owner and nobody else. */
   public function toWif(): string
   {
-    return Wif::encode(str_pad(gmp_export($this->d, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN), 32, "\x00",
-                               STR_PAD_LEFT), $this->compressed);
+    return Wif::encode($this->d, $this->compressed);
   }
 
   public function publicKey(?bool $compressed = null): string

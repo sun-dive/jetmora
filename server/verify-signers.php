@@ -136,7 +136,7 @@ ok(Appender::verifySignature($entry, $bPub, $bSig),
 ok(!Appender::verifySignature($entry . 'x', $bPub, $bSig), 'a changed entry is refused');
 ok(BsvSigner::verify($entry, $bPub, $bSig), '...and our mirror agrees');
 // ⚠ THE MIRROR-IMAGE TRAP: signing the raw bytes as if they were a digest.
-$bad = Secp256k1::sign(gmp_import(random_bytes(32), 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN),
+$bad = Secp256k1::sign(random_bytes(32),
                        hash('sha256', hash('sha256', $entry, true), true));
 ok(!Appender::verifySignature($entry, $bPub, $bad),
    '⛔ a DOUBLE-hashed digest is refused — the wrong hash verifies nowhere and looks perfect');
@@ -166,6 +166,10 @@ ok($again->publicKey() === $jPub,
    '★★★ the same phrase on another device gives the SAME KEY — the exit story, end to end');
 ok(JetmoraSigner::fromSeed(Bip39::toSeed($mn, 'x'), "m/44'/0'/0'")->publicKey() !== $jPub,
    '⚠ ...and a passphrase gives an entirely different wallet');
+
+$refused = false;
+try { BsvSigner::fromPrivateKey(str_repeat("\x00", 32)); } catch (BsvSignerError) { $refused = true; }
+ok($refused, 'a private key of zero is refused when the signer is made, not later when it is used');
 
 printf("\n%s  %d passed, %d failed   [scheme-aware signing · graded by the CHAIN's verifier]\n",
   $fail === 0 ? '✅' : '⚠', $pass, $fail);

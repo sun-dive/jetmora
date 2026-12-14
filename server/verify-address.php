@@ -120,8 +120,13 @@ $mkB58 = function (int $ver, string $p): string {
   $d = chr($ver) . $p;
   $d .= substr(hash('sha256', hash('sha256', $d, true), true), 0, 4);
   $A = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-  $n = gmp_import($d, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN); $o = '';
-  while (gmp_sign($n) > 0) { $o = $A[gmp_intval(gmp_mod($n, 58))] . $o; $n = gmp_div_q($n, 58); }
+  // base58 by long division of the bytes by 58: an algorithm of its own beside the decoders'
+  $bytes = array_values(unpack('C*', ltrim($d, "\x00")) ?: []); $o = '';
+  while ($bytes) {
+    $rem = 0; $q = [];
+    foreach ($bytes as $v) { $cur = ($rem << 8) | $v; $digit = intdiv($cur, 58); $rem = $cur % 58; if ($q || $digit) $q[] = $digit; }
+    $o = $A[$rem] . $o; $bytes = $q;
+  }
   return str_repeat('1', strlen($d) - strlen(ltrim($d, "\x00"))) . $o;
 };
 $leadingJ = 0; $parses = 0;

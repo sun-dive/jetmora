@@ -45,24 +45,31 @@ final class Base58KeyCodec
       $payload = chr($version) . $payload;
     }
     $body = $payload . substr(hash('sha256', hash('sha256', $payload, true), true), 0, 4);
-    $n = gmp_import($body, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-    $out = '';
-    while (gmp_sign($n) > 0) { $out = self::ALPHABET[gmp_intval(gmp_mod($n, 58))] . $out; $n = gmp_div_q($n, 58); }
-    return str_repeat('1', strlen($body) - strlen(ltrim($body, "\x00"))) . $out;
+    $digits = [];                                       // base 58, least significant first
+    for ($i = 0, $n = strlen($body); $i < $n; $i++) {
+      $carry = ord($body[$i]);
+      foreach ($digits as $k => $d) { $carry += $d << 8; $digits[$k] = $carry % 58; $carry = intdiv($carry, 58); }
+      for (; $carry > 0; $carry = intdiv($carry, 58)) $digits[] = $carry % 58;
+    }
+    $out = str_repeat('1', strlen($body) - strlen(ltrim($body, "\x00")));   // a leading zero byte is a '1'
+    for ($k = count($digits) - 1; $k >= 0; $k--) $out .= self::ALPHABET[$digits[$k]];
+    return $out;
   }
 
   /** @return string|null the payload WITHOUT its checksum, or null if malformed */
   public static function decode(string $s): ?string
   {
     if ($s === '') return null;
-    $n = gmp_init(0);
+    $bytes = [];                                        // base 256, least significant first
     for ($i = 0, $L = strlen($s); $i < $L; $i++) {
       $p = strpos(self::ALPHABET, $s[$i]);
       if ($p === false) return null;
-      $n = gmp_add(gmp_mul($n, 58), $p);
+      $carry = $p;
+      foreach ($bytes as $k => $v) { $carry += $v * 58; $bytes[$k] = $carry & 0xff; $carry >>= 8; }
+      for (; $carry > 0; $carry >>= 8) $bytes[] = $carry & 0xff;
     }
-    $b = gmp_sign($n) === 0 ? '' : gmp_export($n, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-    $b = str_repeat("\x00", strlen($s) - strlen(ltrim($s, '1'))) . $b;
+    $b = str_repeat("\x00", strlen($s) - strlen(ltrim($s, '1')));         // a leading '1' is a zero byte
+    for ($k = count($bytes) - 1; $k >= 0; $k--) $b .= chr($bytes[$k]);
     if (strlen($b) < 5) return null;
     $body = substr($b, 0, -4);
     if (substr(hash('sha256', hash('sha256', $body, true), true), 0, 4) !== substr($b, -4)) return null;
@@ -77,9 +84,30 @@ final class Bip32
   private const XPRV = "\x04\x88\xad\xe4";       // mainnet private
   private const XPUB = "\x04\x88\xb2\x1e";       // mainnet public
 
-  private static function n(): GMP
+  /** The curve's order n, 32 bytes big-endian: a private key is 1 to n − 1. Big-endian strings of one length compare
+   *  as their numbers do, so strcmp() orders keys. */
+  private static function n(): string
   {
-    return gmp_init('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141', 16);
+    return hex2bin('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141');
+  }
+
+  /** (a + b) mod n, for two 32-byte big-endian numbers below n: the sum is below 2n, so n comes off at most once. */
+  private static function addModN(string $a, string $b): string
+  {
+    $sum = ''; $carry = 0;
+    for ($i = 31; $i >= 0; $i--) {
+      $t = ord($a[$i]) + ord($b[$i]) + $carry;
+      $sum = chr($t & 0xff) . $sum; $carry = $t >> 8;
+    }
+    if ($carry === 0 && strcmp($sum, self::n()) < 0) return $sum;
+    // n or more: take n off. A carry out of the 256 bits comes back as the borrow this leaves, and the two cancel.
+    $n = self::n(); $out = ''; $borrow = 0;
+    for ($i = 31; $i >= 0; $i--) {
+      $t = ord($sum[$i]) - ord($n[$i]) - $borrow;
+      $borrow = $t < 0 ? 1 : 0;
+      $out = chr($t & 0xff) . $out;
+    }
+    return $out;
   }
 
   /** @return array{key:string,chain:string,depth:int,parentFp:string,index:int} */
@@ -87,9 +115,9 @@ final class Bip32
   {
     if (strlen($seed) < 16 || strlen($seed) > 64) throw new Bip32Error('a seed is 16 to 64 bytes');
     $I = hash_hmac('sha512', $seed, self::CURVE, true);
-    $k = gmp_import(substr($I, 0, 32), 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
+    $k = substr($I, 0, 32);
     // ⚠ UNLIKE ed25519: not every 32-byte string is a valid secp256k1 key, so this check is required.
-    if (gmp_sign($k) === 0 || gmp_cmp($k, self::n()) >= 0)
+    if ($k === str_repeat("\x00", 32) || strcmp($k, self::n()) >= 0)
       throw new Bip32Error('master key is invalid — astronomically unlikely, and must not be ignored');
     return ['key' => substr($I, 0, 32), 'chain' => substr($I, 32, 32),
             'depth' => 0, 'parentFp' => "\x00\x00\x00\x00", 'index' => 0];
@@ -98,18 +126,17 @@ final class Bip32
   public static function child(array $node, int $index): array
   {
     $hardened = $index >= self::HARDENED;
-    $kpar = gmp_import($node['key'], 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
     // ⚠ HARDENED prefixes 0x00 and uses the PRIVATE key; NORMAL uses the compressed PUBLIC key.
     //   Confusing the two derives a different tree that is perfectly valid and nobody else's.
     $data = ($hardened ? "\x00" . $node['key'] : self::publicKey($node)) . pack('N', $index);
     $I = hash_hmac('sha512', $data, $node['chain'], true);
-    $IL = gmp_import(substr($I, 0, 32), 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
+    $IL = substr($I, 0, 32);
     // ★★ `(IL + kpar) mod n` — NOT `IL`. SLIP-0010's ed25519 takes IL directly; doing that here, or
     //    this there, yields keys that verify perfectly and match no other wallet.
-    if (gmp_cmp($IL, self::n()) >= 0) throw new Bip32Error("index $index is invalid; use the next one");
-    $ki = gmp_mod(gmp_add($IL, $kpar), self::n());
-    if (gmp_sign($ki) === 0) throw new Bip32Error("index $index yields a zero key; use the next one");
-    return ['key' => str_pad(gmp_export($ki, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN), 32, "\x00", STR_PAD_LEFT),
+    if (strcmp($IL, self::n()) >= 0) throw new Bip32Error("index $index is invalid; use the next one");
+    $ki = self::addModN($IL, $node['key']);
+    if ($ki === str_repeat("\x00", 32)) throw new Bip32Error("index $index yields a zero key; use the next one");
+    return ['key' => $ki,
             'chain' => substr($I, 32, 32), 'depth' => $node['depth'] + 1,
             'parentFp' => self::fingerprint($node), 'index' => $index];
   }
@@ -133,7 +160,7 @@ final class Bip32
 
   public static function publicKey(array $node): string
   {
-    return Secp256k1::publicKey(gmp_import($node['key'], 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN), true);
+    return Secp256k1::publicKey($node['key'], true);
   }
 
   public static function fingerprint(array $node): string

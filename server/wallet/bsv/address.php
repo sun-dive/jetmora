@@ -41,16 +41,18 @@ final class Base58Check
   public static function decode(string $s): ?array
   {
     if ($s === '') return null;
-    $num = gmp_init(0);
+    $digits = [];                                       // base 256, least significant first
     for ($i = 0, $n = strlen($s); $i < $n; $i++) {
       $p = strpos(self::ALPHABET, $s[$i]);
       if ($p === false) return null;
-      $num = gmp_add(gmp_mul($num, 58), $p);
+      $carry = $p;
+      foreach ($digits as $k => $v) { $carry += $v * 58; $digits[$k] = $carry & 0xff; $carry >>= 8; }
+      for (; $carry > 0; $carry >>= 8) $digits[] = $carry & 0xff;
     }
-    $bytes = gmp_sign($num) === 0 ? '' : gmp_export($num, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
     // ⚠ leading '1's are leading zero BYTES, and they are data — dropping them changes the payload
     $lead = strlen($s) - strlen(ltrim($s, '1'));
-    $bytes = str_repeat("\x00", $lead) . $bytes;
+    $bytes = str_repeat("\x00", $lead);
+    for ($k = count($digits) - 1; $k >= 0; $k--) $bytes .= chr($digits[$k]);
     if (strlen($bytes) < 5) return null;
     $body = substr($bytes, 0, -4);
     $sum  = substr($bytes, -4);

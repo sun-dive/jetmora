@@ -48,7 +48,7 @@ foreach (['random' => 'random', 'leading_zero_k' => "★ leading-zero k (CVE-202
     // ⚠ the leading-zero set was captured with the digest recorded separately; both use sha256(msg)
     $dig = $digestOf($r['msg']);
     if (!Secp256k1::verifyDigest((string)hex2bin($r['der']), (string)hex2bin($r['pub']), $dig)) $rejected++;
-    if (bin2hex(Secp256k1::sign(gmp_init($r['priv'], 16), $dig, true)) !== $r['der']) $differed++;
+    if (bin2hex(Secp256k1::sign(hex2bin(str_pad($r['priv'], 64, '0', STR_PAD_LEFT)), $dig, true)) !== $r['der']) $differed++;
   }
   $n = count($rows);
   ok($rejected === 0, sprintf('%s — all %d SDK signatures VERIFY under ours (%d rejected)', $label, $n, $rejected));

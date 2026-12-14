@@ -23,7 +23,6 @@
 declare(strict_types=1);
 require_once __DIR__ . '/secp256k1.php';
 
-if (!extension_loaded('gmp'))     { fwrite(STDERR, "⛔ ext-gmp required\n"); exit(2); }
 $oracle = extension_loaded('openssl') && in_array('secp256k1', openssl_get_curve_names() ?: [], true);
 
 $pass = 0; $fail = 0;
@@ -58,8 +57,8 @@ if (!$oracle) {
   $N = isset($argv[1]) ? max(1, (int)$argv[1]) : 100;
   $agreed = 0; $rt = 0; $det = 0; $distinct = [];
   for ($i = 0; $i < $N; $i++) {
-    do { $dRaw = random_bytes(32); $d = gmp_import($dRaw, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN); }
-    while (gmp_cmp($d, 1) < 0);
+    do { $dRaw = random_bytes(32); $d = $dRaw; }
+    while ($dRaw === str_repeat("\x00", 32));
     $pub = Secp256k1::publicKey($d, true);
     $msg = random_bytes(1 + random_int(0, 120));
     $dig = hash('sha256', $msg, true);
@@ -84,7 +83,7 @@ if (!$oracle) {
 
 // ── 3. the properties that do not need an oracle ────────────────────────────────────────────────────
 echo "\n── properties ──\n";
-$d   = gmp_init('0000000000000000000000000000000000000000000000000000000000000001', 16);
+$d   = str_repeat("\x00", 31) . "\x01";
 $dig = hash('sha256', 'jetmora', true);
 $a = Secp256k1::sign($d, $dig);
 $b = Secp256k1::sign($d, hash('sha256', 'jetmorb', true));
@@ -102,7 +101,7 @@ ok($der !== null && strcmp($der[1], $half) <= 0, 'lowS:true normalises s to the 
 ok(Secp256k1::verifyDigest($sigLowS, Secp256k1::publicKey($d), $dig), '...and the normalised signature still verifies');
 ok(Secp256k1::decodeDer(Secp256k1::sign($d, $dig)) !== null, 'our DER survives our own STRICT parser');
 
-try { Secp256k1::sign(gmp_init(0), $dig); ok(false, 'a zero private key is refused'); }
+try { Secp256k1::sign(str_repeat("\x00", 32), $dig); ok(false, 'a zero private key is refused'); }
 catch (Throwable) { ok(true, 'a zero private key is refused'); }
 try { Secp256k1::sign($d, 'short'); ok(false, 'a non-32-byte digest is refused'); }
 catch (Throwable) { ok(true, 'a non-32-byte digest is refused'); }
@@ -118,8 +117,8 @@ echo "\n── ⏱ scalar blinding ──\n";
 $bench = function (callable $f, int $n = 200): float {
   $t = microtime(true); for ($i = 0; $i < $n; $i++) $f(); return (microtime(true) - $t) / $n;
 };
-$dLo = gmp_init(1);                           // 1 bit
-$dHi = gmp_sub(gmp_pow(2, 255), 1);           // 255 bits
+$dLo = str_repeat("\x00", 31) . "\x01";       // 1 bit
+$dHi = "\x7f" . str_repeat("\xff", 31);       // 255 bits
 $tl = $bench(fn() => Secp256k1::publicKey($dLo));
 $th = $bench(fn() => Secp256k1::publicKey($dHi));
 $ratio = $tl > 0 ? $th / $tl : INF;

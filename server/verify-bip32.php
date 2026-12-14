@@ -140,6 +140,16 @@ catch (Throwable $e) { ok(str_contains($e->getMessage(), 'not a valid WIF'), 'a 
 ok(BsvSigner::fromSeed(Bip39::toSeed($mn), "m/44'/236'/0'/0/1")->publicKey() !== $sgn->publicKey(),
    'the next address index is a different key');
 
+echo "\n── base58 keeps leading zero bytes ──\n";
+// no WIF or extended key starts with a zero byte, so the vectors above never reach this: each one is a '1'
+$kept = true;
+foreach (["\x00", "\x00\x00\x00", "\x00\x00\x01\x02\xff"] as $lead) {
+  $payload = $lead . random_bytes(20);
+  $s = Base58KeyCodec::encode($payload);
+  $kept = $kept && str_starts_with($s, str_repeat('1', strlen($lead) - strlen(ltrim($lead, "\x00")))) && Base58KeyCodec::decode($s) === $payload;
+}
+ok($kept, 'payloads starting with 1, 3 and 2 zero bytes: as many leading 1s, and back to the same bytes');
+
 printf("\n%s  %d passed, %d failed   [BIP-32 + WIF · BIP-32 and BIP-39 official vectors]\n",
   $fail === 0 ? '✅' : '⚠', $pass, $fail);
 exit($fail === 0 ? 0 : 1);
