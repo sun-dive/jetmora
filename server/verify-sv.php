@@ -14,12 +14,6 @@
 declare(strict_types=1);
 require_once __DIR__ . '/interpreter-sv.php';
 
-if (!extension_loaded('gmp')) {
-  fwrite(STDERR, "⛔ ext-gmp is required. Measured: BCMath is ~1,150× slower at the ceiling and has no\n");
-  fwrite(STDERR, "   bitwise operations at all, and PHP's native int silently becomes a float on overflow.\n");
-  exit(2);
-}
-
 $all = in_array('--all', $argv, true);
 $doc = json_decode(file_get_contents(__DIR__ . '/../vectors/core.json'), true);
 $want = $all ? ['bsv', '013', 'jetmora'] : ['bsv'];

@@ -34,11 +34,11 @@ function node_script(string $text): string
   $out = '';
   foreach (preg_split('/\s+/', trim($text), -1, PREG_SPLIT_NO_EMPTY) as $w) {
     if (preg_match('/^-?\d+$/', $w)) {
-      $n = gmp_init($w);
-      if (gmp_sign($n) === 0) $out .= "\x00";
-      elseif (gmp_cmp($n, -1) === 0) $out .= "\x4f";
-      elseif (gmp_cmp($n, 1) >= 0 && gmp_cmp($n, 16) <= 0) $out .= chr(0x50 + gmp_intval($n));
-      else $out .= node_push(InterpreterSV::fromInt($n));
+      $n = SvNumber::fromDecimal($w);
+      if (SvNumber::sign($n) === 0) $out .= "\x00";
+      elseif (SvNumber::cmp($n, SvNumber::fromInt(-1)) === 0) $out .= "\x4f";
+      elseif (SvNumber::cmp($n, SvNumber::fromInt(1)) >= 0 && SvNumber::cmp($n, SvNumber::fromInt(16)) <= 0) $out .= chr(0x50 + SvNumber::toInt($n));
+      else $out .= node_push(SvNumber::toBytes($n));
     } elseif (str_starts_with($w, '0x')) {
       $h = substr($w, 2);
       if ($h === '' || strlen($h) % 2 || !ctype_xdigit($h)) throw new RuntimeException("bad hex: $w");

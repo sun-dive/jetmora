@@ -12,9 +12,8 @@
 // ── THE ARITHMETIC RULE, AND IT IS NOT NEGOTIABLE ────────────────────────────────────────────────────
 // ⚠⚠⚠ NEVER touch PHP's native int for a stack value. `PHP_INT_MAX + 1` silently becomes a float:
 // precision gone, NO error raised. Fatal for a machine whose product is the same answer every time.
-// Everything numeric goes through GMP.
-// ★ And NEVER convert to decimal. Script numbers are little-endian binary; `gmp_import`/`gmp_export`
-//   speak binary directly. Decimal stringification dominated every timing it appeared in.
+// Every number goes through SvNumber (number-sv.php), our own arithmetic in plain PHP ints: no extension, so a host
+// without GMP judges as every other.
 //
 // ── CHRONICLE ONLY, AS RELAYED ───────────────────────────────────────────────────────────────────────
 // A version 2 transaction's rules, as covenants are sent: no low-S rule, no minimal-number or minimal-push rule, no
@@ -28,6 +27,7 @@
 // from the last executed `OP_CODESEPARATOR`; the curve is `secp256k1.php`, shared on purpose (its header says why).
 declare(strict_types=1);
 require_once __DIR__ . '/ops-sv.php';
+require_once __DIR__ . '/number-sv.php';
 require_once __DIR__ . '/secp256k1.php';
 require_once __DIR__ . '/wallet/bsv/transaction.php';
 
@@ -62,33 +62,9 @@ final class InterpreterSV
   public function __construct(private int $maxOps = 200000) {}
 
   // ── script numbers ─────────────────────────────────────────────────────────────────────────────────
-  // Little-endian sign-magnitude, sign in the HIGH BIT OF THE LAST BYTE.
+  // Little-endian sign-magnitude, sign in the HIGH BIT OF THE LAST BYTE, held as SvNumber's [negative, magnitude].
   // ⚠ BSV applies no minimal-encoding rule on decode, so non-minimal forms are accepted, exactly as
   //   0.1.3 accepted them. Encoding is always minimal.
-
-  /** bytes → GMP integer. */
-  public static function toInt(string $b): GMP {
-    $n = strlen($b);
-    if ($n === 0) return gmp_init(0);
-    $le = strrev($b);                                  // gmp_import wants big-endian
-    $neg = (ord($b[$n - 1]) & 0x80) !== 0;
-    if ($neg) $le[0] = chr(ord($le[0]) & 0x7f);        // clear the sign bit, big-endian first byte
-    $v = gmp_import($le, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-    return $neg ? gmp_neg($v) : $v;
-  }
-
-  /** GMP integer → minimal script-number bytes. */
-  public static function fromInt(GMP $v): string {
-    if (gmp_sign($v) === 0) return '';
-    $neg = gmp_sign($v) < 0;
-    $mag = gmp_abs($v);
-    $be  = gmp_export($mag, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-    $le  = strrev($be);
-    // ⚠ If the top bit of the most significant byte is taken, the sign needs a byte of its own.
-    if (ord($le[strlen($le) - 1]) & 0x80) $le .= $neg ? "\x80" : "\x00";
-    elseif ($neg) $le[strlen($le) - 1] = chr(ord($le[strlen($le) - 1]) | 0x80);
-    return $le;
-  }
 
   /** ⚠ Negative zero (0x80) is DATA and survives on the stack; only truth-casting treats it as false. */
   public static function toBool(string $b): bool {
@@ -111,17 +87,18 @@ final class InterpreterSV
     return array_pop($this->stack);
   }
   private function push(string $b): void { $this->stack[] = $b; }
-  private function popInt(): GMP
+  /** A number taken from the stack: at most 10,000 bytes. */
+  private function popInt(): array
   {
     $b = $this->pop();
     if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('a number longer than 10,000 bytes (relay policy)');
-    return self::toInt($b);
+    return SvNumber::fromBytes($b);
   }
-  private function pushInt(GMP $v): void { $this->push(self::fromInt($v)); }
+  private function pushInt(array $v): void { $this->push(SvNumber::toBytes($v)); }
   /** The result of ADD, SUB, MUL, 1ADD, 1SUB or 2MUL: as the node, no longer than the longest number. */
-  private function pushResult(GMP $v): void
+  private function pushResult(array $v): void
   {
-    $b = self::fromInt($v);
+    $b = SvNumber::toBytes($v);
     if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('script number overflow: a result longer than 10,000 bytes (relay policy)');
     $this->push($b);
   }
@@ -276,19 +253,17 @@ final class InterpreterSV
       case 0x73: $this->need(1);                                              // OP_IFDUP
         $t = $this->stack[count($this->stack) - 1];
         if (self::toBool($t)) $this->push($t); return;
-      case 0x74: $this->pushInt(gmp_init(count($this->stack))); return;        // OP_DEPTH
+      case 0x74: $this->pushInt(SvNumber::fromInt(count($this->stack))); return;  // OP_DEPTH
       case 0x75: $this->pop(); return;                                        // OP_DROP
       case 0x76: $this->need(1); $this->push($this->stack[count($this->stack) - 1]); return; // OP_DUP
       case 0x77: $this->need(2); array_splice($this->stack, count($this->stack) - 2, 1); return; // NIP
       case 0x78: $this->need(2); $this->push($this->stack[count($this->stack) - 2]); return; // OP_OVER
       case 0x79: {                                                            // OP_PICK
-        $n = gmp_intval($this->popInt());
-        if ($n < 0 || $n >= count($this->stack)) throw new SvScriptError('OP_PICK out of range');
+        $n = $this->depthIndex('OP_PICK');
         $this->push($this->stack[count($this->stack) - 1 - $n]); return;
       }
       case 0x7a: {                                                            // OP_ROLL
-        $n = gmp_intval($this->popInt());
-        if ($n < 0 || $n >= count($this->stack)) throw new SvScriptError('OP_ROLL out of range');
+        $n = $this->depthIndex('OP_ROLL');
         $v = array_splice($this->stack, count($this->stack) - 1 - $n, 1);
         $this->push($v[0]); return;
       }
@@ -306,16 +281,16 @@ final class InterpreterSV
       case 0x7e: { $b = $this->pop(); $a = $this->pop(); $this->push($a . $b); return; }   // OP_CAT
       case 0x7f: {                                                            // OP_SPLIT: x n → x[0,n) x[n,)
         $n = $this->popInt(); $a = $this->pop();
-        if (gmp_sign($n) < 0 || gmp_cmp($n, strlen($a)) > 0) throw new SvScriptError('Invalid OP_SPLIT range');
-        $k = gmp_intval($n);
+        if (SvNumber::sign($n) < 0 || SvNumber::cmp($n, SvNumber::fromInt(strlen($a))) > 0) throw new SvScriptError('Invalid OP_SPLIT range');
+        $k = SvNumber::toInt($n);
         $this->push(substr($a, 0, $k)); $this->push(substr($a, $k)); return;
       }
       case 0x80: {                                                            // OP_NUM2BIN: x size → x in size bytes
         $size = $this->popInt();
-        $raw = self::fromInt(self::toInt($this->pop()));                      // minimally encoded first
-        if (gmp_sign($size) < 0 || gmp_cmp($size, self::MAX_ELEMENT) > 0)
+        $raw = SvNumber::minimal($this->pop());                               // minimally encoded first
+        if (SvNumber::sign($size) < 0 || SvNumber::cmp($size, SvNumber::fromInt(self::MAX_ELEMENT)) > 0)
           throw new SvScriptError('Push value size limit exceeded');
-        $n = gmp_intval($size);
+        $n = SvNumber::toInt($size);
         if (strlen($raw) > $n) throw new SvScriptError('The requested encoding is impossible to satisfy');
         if (strlen($raw) === $n) { $this->push($raw); return; }
         $sign = "\x00";                                                       // the sign moves to the new last byte
@@ -327,12 +302,12 @@ final class InterpreterSV
         $this->push($raw . str_repeat("\x00", $n - strlen($raw) - 1) . $sign); return;
       }
       case 0x81: {                                                            // OP_BIN2NUM: the minimal form, a number
-        $b = self::fromInt(self::toInt($this->pop()));
+        $b = SvNumber::minimal($this->pop());
         if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('OP_BIN2NUM: a number longer than 10,000 bytes (relay policy)');
         $this->push($b); return;
       }
       case 0x82: $this->need(1);                                              // OP_SIZE
-        $this->pushInt(gmp_init(strlen($this->stack[count($this->stack) - 1]))); return;
+        $this->pushInt(SvNumber::fromInt(strlen($this->stack[count($this->stack) - 1]))); return;
 
       case 0x83: {                                                            // OP_INVERT
         $a = $this->pop(); $o = '';
@@ -361,27 +336,27 @@ final class InterpreterSV
       }
 
       // ── arithmetic ────────────────────────────────────────────────────────────────────────────────
-      case 0x8b: $this->pushResult(gmp_add($this->popInt(), 1)); return;       // OP_1ADD
-      case 0x8c: $this->pushResult(gmp_sub($this->popInt(), 1)); return;       // OP_1SUB
-      case 0x8d: $this->pushResult(gmp_mul($this->popInt(), 2)); return;       // OP_2MUL
-      case 0x8e: $this->pushInt(self::divTrunc($this->popInt(), gmp_init(2))); return;  // OP_2DIV
-      case 0x8f: $this->pushInt(gmp_neg($this->popInt())); return;            // OP_NEGATE
-      case 0x90: $this->pushInt(gmp_abs($this->popInt())); return;            // OP_ABS
+      case 0x8b: $this->pushResult(SvNumber::add($this->popInt(), SvNumber::fromInt(1))); return;   // OP_1ADD
+      case 0x8c: $this->pushResult(SvNumber::sub($this->popInt(), SvNumber::fromInt(1))); return;   // OP_1SUB
+      case 0x8d: $this->pushResult(SvNumber::mul($this->popInt(), SvNumber::fromInt(2))); return;   // OP_2MUL
+      case 0x8e: $this->pushInt(SvNumber::divTrunc($this->popInt(), SvNumber::fromInt(2))); return; // OP_2DIV
+      case 0x8f: $this->pushInt(SvNumber::neg($this->popInt())); return;                            // OP_NEGATE
+      case 0x90: $this->pushInt(SvNumber::abs($this->popInt())); return;                            // OP_ABS
       case 0x91: $this->push(self::toBool($this->pop()) ? '' : "\x01"); return;   // OP_NOT
       case 0x92: $this->push(self::toBool($this->pop()) ? "\x01" : ''); return;   // OP_0NOTEQUAL
 
-      case 0x93: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(gmp_add($a, $b)); return; }
-      case 0x94: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(gmp_sub($a, $b)); return; }
-      case 0x95: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(gmp_mul($a, $b)); return; }
+      case 0x93: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(SvNumber::add($a, $b)); return; }
+      case 0x94: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(SvNumber::sub($a, $b)); return; }
+      case 0x95: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(SvNumber::mul($a, $b)); return; }
       case 0x96: {                                                            // OP_DIV
         $b = $this->popInt(); $a = $this->popInt();
-        if (gmp_sign($b) === 0) throw new SvScriptError('division by zero');
-        $this->pushInt(self::divTrunc($a, $b)); return;
+        if (SvNumber::sign($b) === 0) throw new SvScriptError('division by zero');
+        $this->pushInt(SvNumber::divTrunc($a, $b)); return;
       }
       case 0x97: {                                                            // OP_MOD
         $b = $this->popInt(); $a = $this->popInt();
-        if (gmp_sign($b) === 0) throw new SvScriptError('modulo by zero');
-        $this->pushInt(self::modTrunc($a, $b)); return;
+        if (SvNumber::sign($b) === 0) throw new SvScriptError('modulo by zero');
+        $this->pushInt(SvNumber::modTrunc($a, $b)); return;
       }
 
       case 0x9a: { $b = $this->pop(); $a = $this->pop();                      // OP_BOOLAND
@@ -391,27 +366,27 @@ final class InterpreterSV
 
       case 0x9c: case 0x9d: {                                                 // NUMEQUAL / VERIFY
         $b = $this->popInt(); $a = $this->popInt();
-        $eq = gmp_cmp($a, $b) === 0;
+        $eq = SvNumber::cmp($a, $b) === 0;
         if ($op === 0x9d) { if (!$eq) throw new SvScriptError('OP_NUMEQUALVERIFY failed'); return; }
         $this->push($eq ? "\x01" : ''); return;
       }
       case 0x9e: { $b = $this->popInt(); $a = $this->popInt();
-        $this->push(gmp_cmp($a, $b) !== 0 ? "\x01" : ''); return; }
+        $this->push(SvNumber::cmp($a, $b) !== 0 ? "\x01" : ''); return; }
       case 0x9f: { $b = $this->popInt(); $a = $this->popInt();
-        $this->push(gmp_cmp($a, $b) < 0 ? "\x01" : ''); return; }
+        $this->push(SvNumber::cmp($a, $b) < 0 ? "\x01" : ''); return; }
       case 0xa0: { $b = $this->popInt(); $a = $this->popInt();
-        $this->push(gmp_cmp($a, $b) > 0 ? "\x01" : ''); return; }
+        $this->push(SvNumber::cmp($a, $b) > 0 ? "\x01" : ''); return; }
       case 0xa1: { $b = $this->popInt(); $a = $this->popInt();
-        $this->push(gmp_cmp($a, $b) <= 0 ? "\x01" : ''); return; }
+        $this->push(SvNumber::cmp($a, $b) <= 0 ? "\x01" : ''); return; }
       case 0xa2: { $b = $this->popInt(); $a = $this->popInt();
-        $this->push(gmp_cmp($a, $b) >= 0 ? "\x01" : ''); return; }
+        $this->push(SvNumber::cmp($a, $b) >= 0 ? "\x01" : ''); return; }
       case 0xa3: { $b = $this->popInt(); $a = $this->popInt();
-        $this->pushInt(gmp_cmp($a, $b) < 0 ? $a : $b); return; }
+        $this->pushInt(SvNumber::cmp($a, $b) < 0 ? $a : $b); return; }
       case 0xa4: { $b = $this->popInt(); $a = $this->popInt();
-        $this->pushInt(gmp_cmp($a, $b) > 0 ? $a : $b); return; }
+        $this->pushInt(SvNumber::cmp($a, $b) > 0 ? $a : $b); return; }
       case 0xa5: {                                                            // OP_WITHIN — min <= x < max
         $max = $this->popInt(); $min = $this->popInt(); $x = $this->popInt();
-        $in = gmp_cmp($x, $min) >= 0 && gmp_cmp($x, $max) < 0;
+        $in = SvNumber::cmp($x, $min) >= 0 && SvNumber::cmp($x, $max) < 0;
         $this->push($in ? "\x01" : ''); return;
       }
 
@@ -463,49 +438,46 @@ final class InterpreterSV
       // ── byte shifts: a string as one big-endian bit string of its own length; zeros come in ───────────
       case 0x98: case 0x99: {                                                 // OP_LSHIFT / OP_RSHIFT (x n -- out)
         $n = $this->popInt(); $x = $this->pop();
-        if (gmp_sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
+        if (SvNumber::sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
         $size = strlen($x);
-        if ($size === 0 || gmp_cmp($n, 8 * $size) >= 0) { $this->push(str_repeat("\x00", $size)); return; }
-        $v = gmp_import($x, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-        $p = gmp_pow(2, gmp_intval($n));
-        $v = $op === 0x98 ? gmp_mod(gmp_mul($v, $p), gmp_pow(2, 8 * $size)) : gmp_div_q($v, $p);
-        $out = gmp_sign($v) === 0 ? '' : gmp_export($v, 1, GMP_MSW_FIRST | GMP_BIG_ENDIAN);
-        $this->push(str_pad($out, $size, "\x00", STR_PAD_LEFT)); return;
+        if ($size === 0 || SvNumber::cmp($n, SvNumber::fromInt(8 * $size)) >= 0) { $this->push(str_repeat("\x00", $size)); return; }
+        $this->push(self::shiftBits($x, SvNumber::toInt($n), $op === 0x98)); return;
       }
 
       // ── Chronicle ─────────────────────────────────────────────────────────────────────────────────
       case 0x62: $this->push($this->versionBytes()); return;                // OP_VER
       case 0xb3: {                                                            // OP_SUBSTR (x begin length -- part)
         $len = $this->popInt(); $begin = $this->popInt(); $x = $this->pop();
-        $size = strlen($x);
-        if (gmp_sign($begin) < 0 || gmp_cmp($begin, $size) >= 0 || gmp_sign($len) < 0
-            || gmp_cmp($len, gmp_sub($size, $begin)) > 0) throw new SvScriptError('OP_SUBSTR: out of range');
-        $this->push(substr($x, gmp_intval($begin), gmp_intval($len))); return;
+        $size = SvNumber::fromInt(strlen($x));
+        if (SvNumber::sign($begin) < 0 || SvNumber::cmp($begin, $size) >= 0 || SvNumber::sign($len) < 0
+            || SvNumber::cmp($len, SvNumber::sub($size, $begin)) > 0) throw new SvScriptError('OP_SUBSTR: out of range');
+        $this->push(substr($x, SvNumber::toInt($begin), SvNumber::toInt($len))); return;
       }
       case 0xb4: case 0xb5: {                                                 // OP_LEFT / OP_RIGHT (x n -- part)
         $n = $this->popInt(); $x = $this->pop();
-        if (gmp_sign($n) < 0 || gmp_cmp($n, strlen($x)) > 0) throw new SvScriptError(sv_op_name($op) . ': out of range');
-        $k = gmp_intval($n);
+        if (SvNumber::sign($n) < 0 || SvNumber::cmp($n, SvNumber::fromInt(strlen($x))) > 0) throw new SvScriptError(sv_op_name($op) . ': out of range');
+        $k = SvNumber::toInt($n);
         $this->push($op === 0xb4 ? substr($x, 0, $k) : substr($x, strlen($x) - $k)); return;
       }
       case 0xb6: case 0xb7: {                                                 // OP_LSHIFTNUM / OP_RSHIFTNUM (x n -- out)
         // x times or divided by 2ⁿ; the division truncates toward zero, as OP_DIV and OP_2DIV do
         $n = $this->popInt(); $x = $this->popInt();
-        if (gmp_sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
-        if (gmp_sign($x) === 0) {
-          // as the node, which first adds the shift's whole bytes to the number's size (none for 0)
-          if ($op === 0xb6 && gmp_cmp(gmp_div_q($n, 8), self::MAX_NUM_BYTES) > 0)
+        if (SvNumber::sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
+        if (SvNumber::sign($x) === 0) {
+          // as the node, which first adds the shift's whole bytes to the number's size (none for 0): n / 8 > 10,000
+          if ($op === 0xb6 && SvNumber::cmp($n, SvNumber::fromInt(8 * (self::MAX_NUM_BYTES + 1))) >= 0)
             throw new SvScriptError('OP_LSHIFTNUM: a number longer than 10,000 bytes (relay policy)');
           $this->push(''); return;
         }
-        $bits = strlen(gmp_strval(gmp_abs($x), 2));
+        $bits = SvNumber::bitLength($x);
         if ($op === 0xb7) {
-          $this->pushInt(gmp_cmp($n, $bits) >= 0 ? gmp_init(0) : gmp_div_q($x, gmp_pow(2, gmp_intval($n))));
+          $this->pushInt(SvNumber::cmp($n, SvNumber::fromInt($bits)) >= 0 ? SvNumber::fromInt(0)
+                                                                         : SvNumber::shiftRight($x, SvNumber::toInt($n)));
           return;
         }
-        if (gmp_cmp(gmp_add($n, $bits), 8 * self::MAX_NUM_BYTES) >= 0)
+        if (SvNumber::cmp(SvNumber::add($n, SvNumber::fromInt($bits)), SvNumber::fromInt(8 * self::MAX_NUM_BYTES)) >= 0)
           throw new SvScriptError('OP_LSHIFTNUM: a number longer than 10,000 bytes (relay policy)');
-        $this->pushInt(gmp_mul($x, gmp_pow(2, gmp_intval($n)))); return;
+        $this->pushInt(SvNumber::shiftLeft($x, SvNumber::toInt($n))); return;
       }
 
       // NOP1, NOP9, NOP10, and CHECKLOCKTIMEVERIFY and CHECKSEQUENCEVERIFY, which do nothing on a coin after Genesis:
@@ -640,19 +612,38 @@ final class InterpreterSV
   {
     $b = $this->pop();
     if (strlen($b) > 4) throw new SvScriptError("OP_CHECKMULTISIG: the $what is longer than 4 bytes");
-    $n = gmp_intval(self::toInt($b));
+    $n = SvNumber::toInt(SvNumber::fromBytes($b));
     if ($n < 0) throw new SvScriptError("OP_CHECKMULTISIG: a negative $what");
     return $n;
   }
 
-  // ⚠⚠ TRUNCATION TOWARD ZERO, NOT FLOOR: -7/2 = -3, NOT -4. And the remainder takes the sign of the
-  //    DIVIDEND: -7 % 2 = -1.
-  // ★ MEASURED, not assumed: GMP's defaults are already both of these — gmp_div_q(-7,2) = -3 and
-  //   gmp_div_r(-7,2) = -1. An earlier version wrapped them in abs-and-restore, which was redundant and
-  //   read as though GMP needed correcting. It does not.
-  // ⛔ gmp_mod is the WRONG function here: it returns a non-negative remainder (gmp_mod(-7,2) = 1).
-  private static function divTrunc(GMP $a, GMP $b): GMP { return gmp_div_q($a, $b); }
-  private static function modTrunc(GMP $a, GMP $b): GMP { return gmp_div_r($a, $b); }
+  /** PICK's and ROLL's depth: from 0 to below the depth of what is left, the whole number checked before it is used. */
+  private function depthIndex(string $op): int
+  {
+    $n = $this->popInt();
+    if (SvNumber::sign($n) < 0 || SvNumber::cmp($n, SvNumber::fromInt(count($this->stack))) >= 0)
+      throw new SvScriptError("$op out of range");
+    return SvNumber::toInt($n);
+  }
+
+  /** A byte string as one big-endian row of bits, shifted left or right by $n bits, fewer than it holds: its length
+   *  kept, the bits shifted out lost, zeros coming in. */
+  private static function shiftBits(string $x, int $n, bool $left): string
+  {
+    $size = strlen($x); $bytes = intdiv($n, 8); $bits = $n % 8; $out = '';
+    for ($i = 0; $i < $size; $i++) {
+      if ($left) {
+        $hi = $i + $bytes < $size ? ord($x[$i + $bytes]) : 0;
+        $lo = $i + $bytes + 1 < $size ? ord($x[$i + $bytes + 1]) : 0;
+        $out .= chr((($hi << $bits) | ($lo >> (8 - $bits))) & 0xff);
+      } else {
+        $lo = $i - $bytes >= 0 ? ord($x[$i - $bytes]) : 0;
+        $hi = $i - $bytes - 1 >= 0 ? ord($x[$i - $bytes - 1]) : 0;
+        $out .= chr((($lo >> $bits) | ($hi << (8 - $bits))) & 0xff);
+      }
+    }
+    return $out;
+  }
 }
 
 /**
