@@ -12,9 +12,10 @@
 //
 // ⚠ What JavaScript carries is not what PHP carries, and the registry says so. JF revision 3 judges ticks here, by
 //   tools/interpreter-jf.mjs's verifyTick. SV and BT are registered under the names PHP registers them by, without a
-//   judge, so judging under either gets PHP's answer, "InterpreterSV does not judge ticks": tools/interpreter.mjs runs
-//   SV scripts but judges no tick, and BT has no JavaScript interpreter. A host whose PHP does not ship a set answers
-//   differently ("this host does not ship interpreter-sv.php"); either way it is no verdict, never a refusal.
+//   judge, so judging under either answers "InterpreterSV does not judge ticks": no verdict, as on a host without the
+//   set. PHP judges SV revision 1 (server/interpreter-sv.php); tools/interpreter.mjs is Bitcoin 0.1.3's and judges no
+//   tick; BT has a judge in neither. A host whose PHP does not ship a set answers "this host does not ship
+//   interpreter-sv.php"; either way it is no verdict, never a refusal.
 import { verifyTick } from './interpreter-jf.mjs'
 
 /** This host has no interpreter that judges ticks for the nVersion asked for: no verdict, never a refusal. */

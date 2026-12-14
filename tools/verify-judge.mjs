@@ -295,13 +295,19 @@ const normJs = async (j, c, crypto) => {
   }
 }
 const kindOf = r => r.noVerdict ? `no verdict (${r.noVerdict})` : r.thrown ? `thrown (${r.thrown})` : r.accepted ? 'accepted' : 'refused'
+/** The two answer alike, but for a lock that declares SV revision 1: PHP judges it (server/interpreter-sv.php), and
+ *  JavaScript, with no SV judge, gives no verdict, as a host without the set does */
+const SV1 = versionBuild('SV', 1)
+const SV1_LOCK = hex(Uint8Array.of(VER, SV1 & 0xff, (SV1 >>> 8) & 0xff, (SV1 >>> 16) & 0xff, SV1 >>> 24))
+const agree = (js, c) => JSON.stringify(js) === JSON.stringify(c.php)
+  || (c.lock.startsWith(SV1_LOCK) && js.noVerdict === 'VersionError' && typeof c.php.accepted === 'boolean')
 /** Judge cases with both, and count where they differ. Each case: { what, entry, input, lock, value } in hex, php filled in. */
 async function compare(cases, j = judge, crypto = undefined, show = 4) {
   let same = 0
   const diffs = []
   for (const c of cases) {
     const js = await normJs(j, c, crypto)
-    if (JSON.stringify(js) === JSON.stringify(c.php)) same++
+    if (agree(js, c)) same++
     else { diffs.push(c); if (diffs.length <= show) console.log(`    differs: ${c.what}\n      php ${JSON.stringify(c.php).slice(0, 160)}\n      js  ${JSON.stringify(js).slice(0, 160)}`) }
   }
   return { same, diffs }
@@ -536,7 +542,7 @@ console.log('\n── crypto missing or broken: no verdict, never a refusal ─�
     const other = []
     for (const c of ALL) {
       const r = await normJs(judge, c, crypto)
-      if (JSON.stringify(r) === JSON.stringify(c.php)) sameVerdict++
+      if (agree(r, c)) sameVerdict++
       else if (r.noVerdict === 'JfHostError' && !c.php.noVerdict) noVerdict++
       else other.push(c.what)
     }
@@ -628,7 +634,10 @@ const DECLARE = []
   add('the four version bytes pushed, the lock starting with a push and not VER: no declaration',
       [4, ...u32le(JF3), W['2DROP'], W['2DROP'], W.TRUE], 'no verdict')
   add('VER JF 2, a version this host does not serve, the tick naming it too', [...declare(versionBuild('JF', 2)), ...body], 'no verdict', versionBuild('JF', 2))
-  add('VER SV 1, a set that judges no ticks', [...declare(versionBuild('SV', 1)), ...body], 'no verdict', versionBuild('SV', 1))
+  add('VER SV 1, the tick naming SV 1: PHP judges it as BSV script, OP_DROP OP_1, and accepts it; JavaScript has no SV judge',
+      [...declare(versionBuild('SV', 1)), 0x75, 0x51], 'accepted', versionBuild('SV', 1))
+  add('...the tick naming JF 3: PHP refuses it for naming another version; JavaScript has no SV judge',
+      [...declare(versionBuild('SV', 1)), 0x75, 0x51], 'another version')
   add('VER 103, a legacy version', [...declare(103), ...body], 'no verdict', 103)
   add('VER and a family in lowercase', [...declare(0x62610003), ...body], 'no verdict', 0x62610003)
   add('VER a second time, after the first instruction: refused', [...declare(), W['2DROP'], ...declare(), W.TRUE], 'refused')
@@ -640,7 +649,7 @@ const DECLARE = []
   ok(VER === W.VER, `the byte the judge reads the declaration by is the JF table's VER, 0x${W.VER.toString(16)}`)
   withPhp(DECLARE)
   for (const c of DECLARE) {
-    const js = await normJs(judge, c), same = JSON.stringify(js) === JSON.stringify(c.php)
+    const js = await normJs(judge, c), same = agree(js, c)
     const right = c.expect === 'another version' ? c.php.accepted === false && c.php.error === hex(utf8(OTHER_VERSION))
                 : c.expect === 'refused' ? c.php.accepted === false && c.php.error !== hex(utf8(OTHER_VERSION))
                 : c.expect === 'accepted' ? c.php.accepted === true : c.php.noVerdict === 'VersionError'

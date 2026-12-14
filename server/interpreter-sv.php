@@ -22,9 +22,18 @@
 // most 500,000 (src/policy/policy.h), so a spend judged here is one the network relays.
 //
 // ── SIGNATURES ───────────────────────────────────────────────────────────────────────────────────────
-// `OP_CHECKSIG` needs the spending transaction, so it runs only under `runSpend()`; `run()` has none and refuses
-// it. The digest is BIP143 with FORKID (`BsvSighash`, graded by the BIP's own vectors), over the locking script
-// from the last executed `OP_CODESEPARATOR`; the curve is `secp256k1.php`, shared on purpose (its header says why).
+// `OP_CHECKSIG` needs what a signature signs, so it runs only under `runSpend()` or `verifyTick()`; `run()` has
+// neither and refuses it. A spend's digest is BIP143 with FORKID (`BsvSighash`, graded by the BIP's own vectors), over
+// the locking script from the last executed `OP_CODESEPARATOR`; the curve is `secp256k1.php`, shared on purpose (its
+// header says why).
+//
+// ── TICKS: SV REVISION 1 (spec §3.3) ─────────────────────────────────────────────────────────────────
+// `verifyTick()` judges a jetmora tick whose lock declares SV revision 1 as a node judges a spend, with two
+// differences. A signature signs the tick's preimage (spec §3: the BIP143 layout, sighash type 0x01 and no FORKID),
+// over the script code a spend's would cover, the lock's declaration included. And a tick, which carries no fee, takes
+// at most 5,000 steps: each opcode run is one, and one more for every whole 64 bytes it reads or writes. A push or a
+// copy writes; a move or a drop (MOVES) reads and writes nothing; a signature check reads its preimage; an opcode in a
+// branch not taken does not run.
 declare(strict_types=1);
 require_once __DIR__ . '/ops-sv.php';
 require_once __DIR__ . '/number-sv.php';
@@ -49,6 +58,11 @@ final class InterpreterSV
   /** the script running, and where its script code starts: just after the last executed OP_CODESEPARATOR */
   private string $script = '';
   private int $codeFrom = 0;
+  /** while a tick is judged: the preimage its signatures sign, and its steps so far; both null in a spend or run() */
+  private ?string $preimage = null;
+  private ?int $steps = null;
+  /** the opcode running: a move or a drop takes no step for the bytes it moves */
+  private int $current = -1;
 
   /** BSV's largest stack element since Genesis; `OP_NUM2BIN` refuses a size past it */
   private const MAX_ELEMENT = 0xffffffff;
@@ -57,6 +71,13 @@ final class InterpreterSV
   private const MAX_NUM_BYTES = 10_000;
   /** the longest script, by relay policy (DEFAULT_MAX_SCRIPT_SIZE_POLICY_AFTER_GENESIS) */
   private const MAX_SCRIPT_BYTES = 500_000;
+  /** a tick's lock starts with this: VER, then SV revision 1's nVersion, 0x56530001, little-endian (spec §3.3) */
+  public const DECLARATION = "\xd1\x01\x00\x53\x56";
+  /** the most steps a tick takes, both runs together (spec §3.3) */
+  public const TICK_MAX_STEPS = 5000;
+  /** the opcodes that only move or drop what they take: DROP 2DROP NIP TOALTSTACK FROMALTSTACK SWAP 2SWAP ROT 2ROT ROLL */
+  private const MOVES = [0x75 => true, 0x6d => true, 0x77 => true, 0x6b => true, 0x6c => true,
+                         0x7c => true, 0x72 => true, 0x7b => true, 0x71 => true, 0x7a => true];
 
   /** Operator policy, never a protocol constant (§4.5). Past the budget there is simply no proof. */
   public function __construct(private int $maxOps = 200000) {}
@@ -84,9 +105,14 @@ final class InterpreterSV
   }
   private function pop(): string {
     if (!$this->stack) throw new SvScriptError('stack underflow');
-    return array_pop($this->stack);
+    $b = array_pop($this->stack);
+    if ($this->steps !== null) $this->touched($b);
+    return $b;
   }
-  private function push(string $b): void { $this->stack[] = $b; }
+  private function push(string $b): void {
+    if ($this->steps !== null) $this->touched($b);
+    $this->stack[] = $b;
+  }
   /** A number taken from the stack: at most 10,000 bytes. */
   private function popInt(): array
   {
@@ -105,6 +131,16 @@ final class InterpreterSV
   private function executing(): bool {
     foreach ($this->cond as $c) if (!$c[0]) return false;
     return true;
+  }
+
+  // ── a tick's steps ─────────────────────────────────────────────────────────────────────────────────
+  /** Bytes an opcode reads or writes: a step for every whole 64, unless the opcode only moves or drops them. */
+  private function touched(string $b): void {
+    if (!isset(self::MOVES[$this->current])) $this->charge(intdiv(strlen($b), 64));
+  }
+  private function charge(int $n): void {
+    $this->steps += $n;
+    if ($this->steps > self::TICK_MAX_STEPS) throw new SvScriptError('the tick takes more than 5,000 steps');
   }
 
   /**
@@ -133,8 +169,35 @@ final class InterpreterSV
     return $this->stack;
   }
 
-  /** One script on the current main stack. */
-  private function exec(string $script, ?string $checksigData = null): void
+  /**
+   * Judge a tick whose lock declares SV revision 1 (spec §3.3), as a node judges a spend: the unlocking script, which
+   * may be any script, then the lock, its declaration stepped over, on the stack the first left. Accepted when the lock
+   * leaves a true item on top; any error refuses it. The preimage is the tick's (spec §3), built by the judge. No
+   * operator's op budget applies: a tick's limits are the version's, the same on every host.
+   * @return array{accepted: bool, stack?: string[], error?: string} the stack's items in hex
+   */
+  public static function verifyTick(string $unlocking, string $lock, ?string $preimage): array
+  {
+    if (!str_starts_with($lock, self::DECLARATION))
+      return ['accepted' => false, 'error' => 'the lock does not start with the declaration of SV revision 1'];
+    $vm = new self(PHP_INT_MAX);
+    $vm->preimage = $preimage;
+    $vm->steps = 0;
+    try {
+      $vm->exec($unlocking, $lock);                       // a signature in the unlocking script covers the lock too
+      $vm->exec($lock, null, strlen(self::DECLARATION));
+    } catch (SvScriptError $e) {
+      return ['accepted' => false, 'error' => $e->getMessage()];
+    } catch (Throwable $e) {
+      return ['accepted' => false, 'error' => 'the interpreter faulted: ' . get_class($e)];   // no host paths
+    }
+    $stack = array_map('bin2hex', $vm->stack);
+    if ($vm->stack && self::toBool($vm->stack[count($vm->stack) - 1])) return ['accepted' => true, 'stack' => $stack];
+    return ['accepted' => false, 'stack' => $stack, 'error' => 'the lock did not leave a true item on top'];
+  }
+
+  /** One script on the current main stack, from byte $from (a tick's lock runs from after its declaration). */
+  private function exec(string $script, ?string $checksigData = null, int $from = 0): void
   {
     $this->alt = $this->cond = [];
     $this->opCount = 0;
@@ -143,7 +206,7 @@ final class InterpreterSV
     $this->checksigData = $checksigData;
     $len = strlen($script);
     if ($len > self::MAX_SCRIPT_BYTES) throw new SvScriptError('a script longer than 500,000 bytes (relay policy)');
-    $i = 0;
+    $i = $from;
     $returned = false;
 
     while ($i < $len) {
@@ -151,6 +214,8 @@ final class InterpreterSV
       $op = ord($script[$i]); $i++;
       // after an OP_RETURN inside an IF nothing more runs but another OP_RETURN; the rest must still parse (Genesis)
       $exec = $this->executing() && (!$returned || $op === 0x6a);
+      $this->current = $op;
+      if ($exec && $this->steps !== null) $this->charge(1);                  // a tick: each opcode run is a step
 
       // ── pushes ───────────────────────────────────────────────────────────────────────────────────
       if ($op >= 1 && $op <= 0x4b) {
@@ -275,6 +340,7 @@ final class InterpreterSV
         $this->push($v[0]); return;
       case 0x7d: $this->need(2);                                              // OP_TUCK
         $t = $this->stack[count($this->stack) - 1];
+        if ($this->steps !== null) $this->touched($t);                        // a copy writes what it copies
         array_splice($this->stack, count($this->stack) - 2, 0, [$t]); return;
 
       // ── byte strings ──────────────────────────────────────────────────────────────────────────────
@@ -292,6 +358,10 @@ final class InterpreterSV
           throw new SvScriptError('Push value size limit exceeded');
         $n = SvNumber::toInt($size);
         if (strlen($raw) > $n) throw new SvScriptError('The requested encoding is impossible to satisfy');
+        // a tick: the steps for what this writes are counted before the bytes are made, so it never builds a size it
+        // could not pay for
+        if ($this->steps !== null && $this->steps + intdiv($n, 64) > self::TICK_MAX_STEPS)
+          throw new SvScriptError('the tick takes more than 5,000 steps');
         if (strlen($raw) === $n) { $this->push($raw); return; }
         $sign = "\x00";                                                       // the sign moves to the new last byte
         if ($raw !== '') {
@@ -403,7 +473,7 @@ final class InterpreterSV
 
       // ── signatures ────────────────────────────────────────────────────────────────────────────────
       case 0xac: case 0xad: {                                                 // OP_CHECKSIG / CHECKSIGVERIFY
-        if ($this->spend === null) throw new SvScriptError('OP_CHECKSIG needs the spending transaction');
+        if ($this->spend === null && $this->steps === null) throw new SvScriptError('OP_CHECKSIG needs the spending transaction');
         $pub = $this->pop(); $sig = $this->pop();
         $this->checkEncoding($sig, $pub);
         $ok = $this->checkSig($sig, $pub, $this->scriptCode());
@@ -414,7 +484,7 @@ final class InterpreterSV
         // ([sig …] m [key …] n -- bool), and one more item below the signatures, taken unchecked. Signatures are
         // tried against the keys in order, the last of each first; it fails once fewer keys are left than
         // signatures.
-        if ($this->spend === null) throw new SvScriptError('OP_CHECKMULTISIG needs the spending transaction');
+        if ($this->spend === null && $this->steps === null) throw new SvScriptError('OP_CHECKMULTISIG needs the spending transaction');
         $nKeys = $this->popCount('public key count');
         $this->opCount += $nKeys;
         $keys = [];
@@ -500,6 +570,7 @@ final class InterpreterSV
   /**
    * The encoding every spend on BSV is held to, its FORKID rule turning strict encoding on: a strict DER signature
    * (BIP66) whose sighash byte is ALL, NONE or SINGLE with FORKID, and a compressed or uncompressed public key.
+   * A tick's signature is held to the same, but for its sighash byte, which is 0x01 (spec §3).
    * An empty signature passes, and is false. Low S is not required of a version 2 spend (Chronicle).
    */
   private function checkEncoding(string $sig, string $pub): void
@@ -507,9 +578,13 @@ final class InterpreterSV
     if ($sig !== '') {
       if (!self::strictDer($sig)) throw new SvScriptError('the signature is not strict DER');
       $type = ord($sig[strlen($sig) - 1]);
-      $base = $type & 0x1f;                                   // less CHRONICLE, FORKID and ANYONECANPAY
-      if ($base < 1 || $base > 3) throw new SvScriptError('an undefined sighash type');
-      if (($type & BsvSighash::FORKID) === 0) throw new SvScriptError('Signature must use SIGHASH_FORKID');
+      if ($this->steps !== null) {
+        if ($type !== 0x01) throw new SvScriptError('a tick\'s signature has sighash type 0x01: SIGHASH_ALL, no FORKID');
+      } else {
+        $base = $type & 0x1f;                                 // less CHRONICLE, FORKID and ANYONECANPAY
+        if ($base < 1 || $base > 3) throw new SvScriptError('an undefined sighash type');
+        if (($type & BsvSighash::FORKID) === 0) throw new SvScriptError('Signature must use SIGHASH_FORKID');
+      }
     }
     $n = strlen($pub);
     if (!(($n === 33 && ($pub[0] === "\x02" || $pub[0] === "\x03")) || ($n === 65 && $pub[0] === "\x04")))
@@ -518,17 +593,30 @@ final class InterpreterSV
 
   /**
    * A signature over this spend: DER, then one sighash byte. With CHRONICLE (0x20) it signs Bitcoin's original
-   * digest, otherwise BIP143's.
+   * digest, otherwise BIP143's. A tick's signs the tick's preimage over this script code, which the check reads.
    */
   private function checkSig(string $sig, string $pub, string $scriptCode): bool
   {
     if ($sig === '') return false;
+    if ($this->steps !== null) {
+      $pre = $this->tickPreimage($scriptCode);
+      $this->charge(intdiv(strlen($pre), 64));
+      return Secp256k1::verifyDigest(substr($sig, 0, -1), $pub, BsvBytes::dsha256($pre));
+    }
     $type = ord($sig[strlen($sig) - 1]);
     [$tx, $input, $amount] = $this->spend;
     $digest = ($type & 0x20) !== 0
       ? self::originalDigest($tx, $input, $scriptCode, $type)
       : BsvSighash::hash($tx, $input, $scriptCode, $amount, $type);
     return Secp256k1::verifyDigest(substr($sig, 0, -1), $pub, $digest);
+  }
+
+  /** The tick's preimage over a script code: the BIP143 layout holds 104 bytes before the script code and 52 after. */
+  private function tickPreimage(string $scriptCode): string
+  {
+    $p = $this->preimage;
+    if ($p === null || strlen($p) < 157) throw new SvScriptError('OP_CHECKSIG needs the tick\'s preimage');
+    return substr($p, 0, 104) . BsvBytes::varint(strlen($scriptCode)) . $scriptCode . substr($p, -52);
   }
 
   /** BIP66: 0x30 len 0x02 lenR R 0x02 lenS S, then the sighash byte; R and S positive, with no padding byte to spare. */
@@ -600,9 +688,14 @@ final class InterpreterSV
     return $out;
   }
 
-  /** The spending transaction's version, its 4 bytes little-endian, as OP_VER pushes it and OP_VERIF compares. */
+  /** The version, its 4 bytes little-endian, as OP_VER pushes it and OP_VERIF compares: the spending transaction's, or
+   *  in a tick the version its entry names, the preimage's first 4 bytes (spec §3). */
   private function versionBytes(): string
   {
+    if ($this->steps !== null) {
+      if ($this->preimage === null || strlen($this->preimage) < 4) throw new SvScriptError('OP_VER needs the tick\'s preimage');
+      return substr($this->preimage, 0, 4);
+    }
     if ($this->spend === null) throw new SvScriptError('OP_VER needs the spending transaction');
     return pack('V', $this->spend[0]->version);
   }
