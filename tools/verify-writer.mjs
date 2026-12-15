@@ -4,8 +4,8 @@
 //   node tools/verify-writer.mjs [--no-browser]
 //
 // The service is staged in a temp folder by running .cpanel.yml's thread-service lines, as server/verify-tip.php does,
-// and served by php -S. Where .cpanel.yml does not deploy the SV set, an SV tick first gets that service's no verdict
-// (501); then the set's four files are staged beside it, and resend() lands the very bytes. Most threads are the BASIC covenant verify-tip.php compiles (basic/basic-jf.mjs): signed by the
+// and served by php -S. It ships the SV set. With the set's four files taken away, as on a host without it, an SV tick
+// gets no verdict (501); once they are back, resend() lands the very bytes, and SV ticks land. Most threads are the BASIC covenant verify-tip.php compiles (basic/basic-jf.mjs): signed by the
 // owner over HASH256(PREIMAGE), value + 1 with nSequence that number, the same script. Some are a signed lock, which
 // takes any successor its owner signs, so a tick can carry what a post would. Keys are WebCrypto Ed25519 keys, as a
 // page's are. Ticks are written by tools/thread-writer.mjs and read back by tools/thread-reader.mjs:
@@ -953,25 +953,26 @@ END IF
 /** The nVersion a tick's bytes name: their first four bytes, little-endian */
 function parseEntryVersion(b) { return (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0 }
 
-// ── the SV set: the service as .cpanel.yml deploys it does not ship it; staged beside it, an SV tick lands ───────────────
-console.log('\n── the SV set: an SV tick, and the service as .cpanel.yml deploys it ──')
+// ── the SV set: on a host without it, no verdict; deployed as .cpanel.yml deploys it, resend() lands, and so do ticks ──
+console.log('\n── the SV set: an SV tick, on a host without the set and on the service as .cpanel.yml deploys it ──')
 {
+  const at = f => join(DOCROOT, 'threads', f)
+  const shipped = SV_FILES.filter(f => existsSync(at(f)))
+  ok(shipped.length === SV_FILES.length, `.cpanel.yml deploys the SV set: ${shipped.length} of its ${SV_FILES.length} files beside the service`)
+  // A host without the set: its files taken away before this server first loads them. Once PHP has found a file it
+  // goes on finding it after it is gone (its realpath cache), so taken away later, require_once fails: 500, not 501.
+  const deployed = shipped.map(f => [f, readFileSync(at(f))])
+  for (const [f] of deployed) rmSync(at(f))
   const T = await thread('sv first', OWNER, { script: svLock(SVK) })
   const { w } = writerOf(REAL, T, { unlock: REAL.svUnlock(SVK) })
-  if (!existsSync(join(DOCROOT, 'threads/interpreter-sv.php'))) {
-    const a = await w.write(bump(1))
-    ok(a.status === 501 && /does not ship interpreter-sv\.php/.test(a.error ?? ''),
-       `.cpanel.yml does not deploy the SV set: judged here and sent, the tick gets no verdict there (${a.status}: ${a.error})`)
-    for (const f of SV_FILES) {
-      mkdirSync(dirname(join(DOCROOT, 'threads', f)), { recursive: true })
-      copyFileSync(join(ROOT, 'server', f), join(DOCROOT, 'threads', f))
-    }
-    const r = await w.resend()
-    ok(r?.status === 201 && same(r.bytes, a.bytes), `its ${SV_FILES.length} files staged beside the service: resend() lands the very bytes it sent (${r?.status})`)
-  } else {
-    const a = await w.write(bump(1))
-    ok(a.status === 201, `.cpanel.yml deploys the SV set: an SV tick lands (${a.status})`)
-  }
+  const a = await w.write(bump(1))
+  ok(a.status === 501 && /does not ship interpreter-sv\.php/.test(a.error ?? ''),
+     `a host without the SV set: judged here and sent, the tick gets no verdict there (${a.status}: ${a.error})`)
+  for (const [f, bytes] of deployed) writeFileSync(at(f), bytes)
+  const r = await w.resend()
+  ok(r?.status === 201 && same(r.bytes, a.bytes), `the set deployed: resend() lands the very bytes it sent (${r?.status})`)
+  const b = await w.write(bump(1))
+  ok(b.status === 201, `and the next SV tick lands (${b.status})`)
 }
 
 for (const [name, run] of Object.entries(SCENARIOS)) {
