@@ -1,0 +1,1500 @@
+// © 2026 sun-dive — Apache License 2.0.
+/**
+ * BASIC → Bitcoin Script, version 1.3 beta: 1.2 beta, for BSV mainnet or for a jetmora thread, as the program says.
+ *
+ * A beta beside basic-sv-1.2-beta.mjs, which is never edited: it began as that file's copy, and for every program 1.2
+ * beta compiles it gives 1.2 beta's bytes (test/basic-sv-1.3-beta.mjs replays the corpus). What it adds is the target,
+ * chosen before compiling, by the program's own first line:
+ *   - a program for BSV mainnet has no VERSION line, and compiles as 1.2 beta compiles it;
+ *   - a program for a jetmora thread says `VERSION SV 1` first. Its script starts with the lock's declaration, VER and
+ *     SV revision 1, D1 01 00 53 56 (jetmora spec §3.3), which a thread's judge steps over and BSV cannot run: 0xd1 is
+ *     no opcode there. In a covenant, the frame's signature carries the type byte 0x01, jetmora's, where BSV's is 0x41
+ *     (spec §3.0a), and two words have a thread's meaning, as a thread has no money and no clock:
+ *       NOT BEFORE t                     the tick index, the tick's nSequence (spec §3), is at least t
+ *       OUTPUT n = PAY amount TO key     output n has the value amount, locked to key by an SV pay-to-key-hash lock:
+ *                                        D1 01 00 53 56, DUP HASH160 <the key's HASH160> EQUALVERIFY CHECKSIG
+ *     The same program compiled with and without the line gives the two twins, a constant different on each.
+ *
+ * 1.2 beta, as it began from 1.1 beta (basic-sv-beta.mjs). What it adds:
+ *   - every opcode BSV runs (the node's src/script/opcodes.h), in its table;
+ *   - in a program, the smaller opcode for the same work: 1 to 16 and -1 as OP_1 to OP_16 and OP_1NEGATE, not a
+ *     two-byte push; `0 PICK` as DUP, `1 PICK` as OVER, `1 ROLL` as SWAP, `2 ROLL` as ROT, and no `0 ROLL`, which does
+ *     nothing; `+ 1` and `- 1` as 1ADD and 1SUB, `* 2` and `/ 2` as 2MUL and 2DIV, `*` and `/` by a larger power of 2
+ *     as LSHIFTNUM and RSHIFTNUM; no TOALTSTACK then FROMALTSTACK, which does nothing; EQUAL, NUMEQUAL, CHECKSIG and
+ *     CHECKMULTISIG then VERIFY as their VERIFY opcodes; NOT then IF as NOTIF, after a comparison. A covenant's frame,
+ *     and a DIM layout's peel and rebuild, are written as 1.1 beta writes them, so the frame reads back as before;
+ *   - the words: SUBSTR(x, from, length), LEFT(x, n), RIGHT(x, n), LSHIFTNUM(x, n), RSHIFTNUM(x, n), VER, DEPTH,
+ *     PICK(n), CHECKMULTISIG(sig1, sig2 BY key1, key2, key3), and CODESEPARATOR, a statement.
+ * It never writes a NOP: relay policy refuses a script that runs one.
+ *
+ * What it is for, his words: "someone who couldn't write Bitcoin Script could write their code in Z80 BASIC and it
+ * would be compiled into Bitcoin Script."
+ *
+ * The language is BRC-173, the one basic-jf.mjs takes.
+ *
+ * The compiler does the stack: a variable is a named stack slot, and every OP_PICK and OP_ROLL depth is computed
+ * from a live model of the stack (`Asm`), never counted by hand. The BASIC never moves the stack itself.
+ *
+ * THE HARD RULE carries over:
+ *   1. the compiled script says what the program says: `x = 2 * 3 + 4` emits a multiply and an add;
+ *   2. fold only what Script cannot express: `^`, as there is no power opcode;
+ *   3. never improve a released version in place: a new version, proved against the old one.
+ * An opcode that does the same work in fewer bytes says the same thing: `x * 2` is 2MUL.
+ *
+ * The scripts are for version 2 (Chronicle) transactions, and for the ticks of SV revision 1, judged as a node judges
+ * those.
+ */
+
+export const BASIC_SV_VERSION = '1.3 beta'
+
+/** 1.0 in the fixed point FMUL and FDIV use: 2^32. */
+export const BASIC_S = 2 ** 32
+
+/** Every opcode BSV runs, in its numbering (the node's src/script/opcodes.h): OP_0, then 0x4c to 0xb9. */
+const NAMED_FROM_4C = [
+  'PUSHDATA1', 'PUSHDATA2', 'PUSHDATA4', '1NEGATE', 'RESERVED', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10',
+  '11', '12', '13', '14', '15', '16', 'NOP', 'VER', 'IF', 'NOTIF', 'VERIF', 'VERNOTIF', 'ELSE', 'ENDIF', 'VERIFY',
+  'RETURN', 'TOALTSTACK', 'FROMALTSTACK', '2DROP', '2DUP', '3DUP', '2OVER', '2ROT', '2SWAP', 'IFDUP', 'DEPTH',
+  'DROP', 'DUP', 'NIP', 'OVER', 'PICK', 'ROLL', 'ROT', 'SWAP', 'TUCK', 'CAT', 'SPLIT', 'NUM2BIN', 'BIN2NUM', 'SIZE',
+  'INVERT', 'AND', 'OR', 'XOR', 'EQUAL', 'EQUALVERIFY', 'RESERVED1', 'RESERVED2', '1ADD', '1SUB', '2MUL', '2DIV',
+  'NEGATE', 'ABS', 'NOT', '0NOTEQUAL', 'ADD', 'SUB', 'MUL', 'DIV', 'MOD', 'LSHIFT', 'RSHIFT', 'BOOLAND', 'BOOLOR',
+  'NUMEQUAL', 'NUMEQUALVERIFY', 'NUMNOTEQUAL', 'LESSTHAN', 'GREATERTHAN', 'LESSTHANOREQUAL', 'GREATERTHANOREQUAL',
+  'MIN', 'MAX', 'WITHIN', 'RIPEMD160', 'SHA1', 'SHA256', 'HASH160', 'HASH256', 'CODESEPARATOR', 'CHECKSIG',
+  'CHECKSIGVERIFY', 'CHECKMULTISIG', 'CHECKMULTISIGVERIFY', 'NOP1', 'CHECKLOCKTIMEVERIFY', 'CHECKSEQUENCEVERIFY',
+  'SUBSTR', 'LEFT', 'RIGHT', 'LSHIFTNUM', 'RSHIFTNUM', 'NOP9', 'NOP10',
+]
+export const OP = Object.freeze(Object.fromEntries([['OP_0', 0x00], ...NAMED_FROM_4C.map((n, i) => [`OP_${n}`, 0x4c + i])]))
+
+// ── chunks and bytes ─────────────────────────────────────────────────────────────────────────────────
+// A chunk is { op } or { op, data }: a push carries its own opcode (a length 1-75, or OP_PUSHDATA1/2/4).
+
+export const op = (code) => ({ op: code })
+
+/** VER and SV revision 1, the first five bytes of a program for a jetmora thread: the lock's declaration. */
+export const SV1_DECLARATION = Object.freeze([0xd1, 0x01, 0x00, 0x53, 0x56])
+/** The declaration as chunks, so a program's chunks still give its bytes: D1, a push of 00, OP_3, OP_6. */
+const DECLARATION_CHUNKS = Object.freeze([op(0xd1), { op: 1, data: [0x00] }, op(0x53), op(0x56)])
+
+/** Script's minimal number encoding: sign-magnitude, little-endian, no leading zero byte. */
+export function snum(n) {
+  if (n === 0) return []
+  const neg = n < 0
+  let x = Math.abs(n)
+  const out = []
+  while (x > 0) { out.push(x & 0xff); x = Math.floor(x / 256) }
+  if (out[out.length - 1] & 0x80) out.push(neg ? 0x80 : 0x00)
+  else if (neg) out[out.length - 1] |= 0x80
+  return out
+}
+
+/** Push a number as the compiler does: OP_0 for zero, otherwise a direct push of its bytes. */
+export const PN = (n) => {
+  const d = snum(n)
+  return d.length === 0 ? op(OP.OP_0) : { op: d.length, data: d }
+}
+
+/** A script's bytes from its chunks: each opcode, then a push's length (PUSHDATA1/2/4 only) and data. */
+export function toBytes(chunks) {
+  const out = []
+  for (const c of chunks) {
+    if (!Number.isInteger(c.op) || c.op < 0 || c.op > 0xff) throw new Error(`BASIC: an opcode with no number (${c.op})`)
+    out.push(c.op)
+    if (!c.data) continue
+    const n = c.data.length
+    if (c.op === OP.OP_PUSHDATA1) out.push(n)
+    else if (c.op === OP.OP_PUSHDATA2) out.push(n & 0xff, n >> 8)
+    else if (c.op === OP.OP_PUSHDATA4) out.push(n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, n >>> 24)
+    else if (c.op > 0x4b) throw new Error(`BASIC: a push with opcode ${c.op} cannot be written`)
+    for (const b of c.data) out.push(b)
+  }
+  return Uint8Array.from(out)
+}
+
+/** k, when a push is 2^k, k from 2, written as Script writes that number (snum); else null. */
+function powerOfTwo(c) {
+  if (!c.data) return c.op === OP.OP_4 ? 2 : c.op === OP.OP_8 ? 3 : c.op === OP.OP_16 ? 4 : null
+  const d = c.data
+  let top = d.length - 1
+  if (top < 0) return null
+  // a top bit of 0x80 has a 0 byte above it, so it does not read as the sign
+  if (d[top] === 0) { if (top === 0 || d[top - 1] !== 0x80) return null; top-- } else if (d[top] & 0x80) return null
+  const b = d[top]
+  if (b & (b - 1)) return null
+  for (let i = 0; i < top; i++) if (d[i] !== 0) return null
+  const k = 8 * top + Math.log2(b)
+  return k >= 2 ? k : null
+}
+
+/**
+ * A program's opcodes, the same work in fewer bytes: each change leaves the stack exactly as before, so the compiler's
+ * model of it still holds. 1 to 16 and -1 pushed as one opcode (the same byte on the stack); `0 PICK` DUP, `1 PICK`
+ * OVER, `1 ROLL` SWAP, `2 ROLL` ROT, `0 ROLL` nothing; `1 ADD` 1ADD, `1 SUB` 1SUB, `2 MUL` 2MUL, `2 DIV` 2DIV; a MUL
+ * or DIV by a larger power of 2, LSHIFTNUM or RSHIFTNUM by its exponent, so `4294967296 MUL` is `32 LSHIFTNUM` (the
+ * same bytes: the shift rounds toward zero as DIV does, and the node refuses a result past the same longest number);
+ * TOALTSTACK then FROMALTSTACK nothing; EQUAL, NUMEQUAL, CHECKSIG or CHECKMULTISIG then VERIFY, its VERIFY opcode; NOT
+ * then IF, NOTIF, when what NOT took was a comparison's 0 or 1 (NOT reads a number, NOTIF any bytes, so only then are
+ * they the same).
+ */
+export function smaller(ops) {
+  const one = ops.map((c) => {
+    if (c.op !== 1 || !c.data || c.data.length !== 1) return c
+    if (c.data[0] >= 1 && c.data[0] <= 16) return op(OP.OP_1 + c.data[0] - 1)
+    if (c.data[0] === 0x81) return op(OP.OP_1NEGATE)
+    return c
+  })
+  const num = (c) => (!c || c.data ? null : c.op === OP.OP_0 ? 0 : c.op >= OP.OP_1 && c.op <= OP.OP_16 ? c.op - OP.OP_1 + 1 : null)
+  const PAIR = new Map([
+    ['0:' + OP.OP_PICK, [OP.OP_DUP]], ['1:' + OP.OP_PICK, [OP.OP_OVER]], ['1:' + OP.OP_ROLL, [OP.OP_SWAP]],
+    ['2:' + OP.OP_ROLL, [OP.OP_ROT]], ['0:' + OP.OP_ROLL, []],
+    ['1:' + OP.OP_ADD, [OP.OP_1ADD]], ['1:' + OP.OP_SUB, [OP.OP_1SUB]], ['2:' + OP.OP_MUL, [OP.OP_2MUL]], ['2:' + OP.OP_DIV, [OP.OP_2DIV]],
+  ])
+  const VERIFIES = new Map([[OP.OP_EQUAL, OP.OP_EQUALVERIFY], [OP.OP_NUMEQUAL, OP.OP_NUMEQUALVERIFY],
+    [OP.OP_CHECKSIG, OP.OP_CHECKSIGVERIFY], [OP.OP_CHECKMULTISIG, OP.OP_CHECKMULTISIGVERIFY]])
+  const BOOLEAN = new Set([OP.OP_EQUAL, OP.OP_NUMEQUAL, OP.OP_NUMNOTEQUAL, OP.OP_LESSTHAN, OP.OP_GREATERTHAN,
+    OP.OP_LESSTHANOREQUAL, OP.OP_GREATERTHANOREQUAL, OP.OP_BOOLAND, OP.OP_BOOLOR, OP.OP_NOT, OP.OP_0NOTEQUAL,
+    OP.OP_CHECKSIG, OP.OP_CHECKMULTISIG, OP.OP_WITHIN])
+  const out = []
+  for (let i = 0; i < one.length; i++) {
+    const c = one[i], d = one[i + 1]
+    const n = num(c)
+    if (d && !d.data && n !== null && PAIR.has(`${n}:${d.op}`)) { out.push(...PAIR.get(`${n}:${d.op}`).map(op)); i++; continue }
+    const k = d && !d.data && (d.op === OP.OP_MUL || d.op === OP.OP_DIV) ? powerOfTwo(c) : null
+    if (k !== null) {
+      out.push(k <= 16 ? op(OP.OP_1 + k - 1) : PN(k), op(d.op === OP.OP_MUL ? OP.OP_LSHIFTNUM : OP.OP_RSHIFTNUM)); i++; continue
+    }
+    if (d && !c.data && !d.data && c.op === OP.OP_TOALTSTACK && d.op === OP.OP_FROMALTSTACK) { i++; continue }
+    if (d && !d.data && !c.data && d.op === OP.OP_VERIFY && VERIFIES.has(c.op)) { out.push(op(VERIFIES.get(c.op))); i++; continue }
+    const before = out[out.length - 1]
+    if (d && !c.data && c.op === OP.OP_NOT && !d.data && d.op === OP.OP_IF && before && !before.data && BOOLEAN.has(before.op)) {
+      out.push(op(OP.OP_NOTIF)); i++; continue
+    }
+    out.push(c)
+  }
+  return out
+}
+
+/**
+ * A signed value in exactly `n` bytes, sign-magnitude little-endian: the form state is carried in.
+ * ⚠ It truncates without a word, so a caller checks the value fits first (`fieldMax`).
+ */
+export function fixedField(v, n) {
+  const neg = v < 0
+  let x = Math.abs(v)
+  const b = []
+  for (let k = 0; k < n; k++) { b.push(x % 256); x = Math.floor(x / 256) }
+  if (neg) b[n - 1] |= 0x80
+  return b
+}
+
+// ── the stack model ──────────────────────────────────────────────────────────────────────────────────
+/**
+ * Every value is referenced by name, and an OP_PICK or OP_ROLL depth is computed from this model. A branch's arms
+ * start from the same stack: the model is snapshotted at OP_IF, restored at OP_ELSE, and the arms must agree at
+ * OP_ENDIF.
+ */
+export class Asm {
+  constructor(names) {
+    this.ops = []
+    this.st = names.slice()
+    this.snap = []
+    this.ifEnd = []
+  }
+  raw(o, pop = 0, push = []) {
+    this.ops.push(o)
+    for (let i = 0; i < pop; i++) this.st.pop()
+    push.forEach(n => this.st.push(n))
+    return this
+  }
+  o(code, pop = 0, push = []) { return this.raw(op(code), pop, push) }
+  num(n, as) { return this.raw(PN(n), 0, [as ?? ('#' + n)]) }
+  depth(name) {
+    const i = this.st.lastIndexOf(name)
+    if (i < 0) throw new Error('unknown: ' + name + ' | ' + this.st.join(','))
+    return this.st.length - 1 - i
+  }
+  pick(name, as) {
+    const d = this.depth(name)
+    this.raw(PN(d), 0, ['_d'])
+    return this.raw(op(OP.OP_PICK), 1, [as ?? name + "'"])
+  }
+  bin(code, as) { return this.o(code, 2, [as]) }
+  /** OP_ROLL: the value moves rather than being copied, so the model removes it from where it was. */
+  roll(name, as) {
+    const d = this.depth(name)
+    this.raw(PN(d), 0, ['_d'])
+    this.raw(op(OP.OP_ROLL), 1, [])
+    const i = this.st.lastIndexOf(name)
+    this.st.splice(i, 1)
+    this.st.push(as ?? name)
+    return this
+  }
+  drop(n) { for (let i = 0; i < n; i++) this.o(OP.OP_DROP, 1, []); return this }
+  /** Rename the top of the model, without an opcode. */
+  rename(as) { this.st.pop(); this.st.push(as); return this }
+  ifBegin() { this.o(OP.OP_IF, 1, []); this.snap.push(this.st.slice()); return this }
+  elseArm() {
+    this.raw(op(OP.OP_ELSE), 0, [])
+    this.ifEnd.push(this.st.slice())
+    this.st = this.snap[this.snap.length - 1].slice()
+    return this
+  }
+  endIf() {
+    this.raw(op(OP.OP_ENDIF), 0, [])
+    const a = this.ifEnd.pop(), b = this.st
+    this.snap.pop()
+    if (a.length !== b.length) {
+      throw new Error('branch mismatch: if=' + a.length + ' else=' + b.length +
+        '\n  if  : ' + a.join(',') + '\n  else: ' + b.join(','))
+    }
+    return this
+  }
+  /** Leave exactly these values above the branch's entry, dropping every intermediate, so both arms agree. */
+  armReturn(names) {
+    names.slice().reverse().forEach(n => { this.pick(n, '_r'); this.raw(op(OP.OP_TOALTSTACK), 1, []) })
+    const base = this.snap[this.snap.length - 1].length
+    this.drop(this.st.length - base)
+    names.forEach(n => this.raw(op(OP.OP_FROMALTSTACK), 0, [n]))
+    return this
+  }
+  /** As armReturn, clearing the whole stack. */
+  armReturnFinal(names) {
+    names.slice().reverse().forEach(n => { this.pick(n, '_r'); this.raw(op(OP.OP_TOALTSTACK), 1, []) })
+    this.drop(this.st.length)
+    names.forEach(n => this.raw(op(OP.OP_FROMALTSTACK), 0, [n]))
+    return this
+  }
+  toAlt(n) { for (let i = 0; i < n; i++) this.o(OP.OP_TOALTSTACK, 1, []); return this }
+}
+
+// ── tokens ───────────────────────────────────────────────────────────────────────────────────────────
+const KEYWORDS = new Set([
+  'LET', 'IF', 'THEN', 'ELSE', 'REM', 'AND', 'OR', 'NOT',
+  'FOR', 'TO', 'STEP', 'NEXT', 'DIM', 'VERIFY', 'END', 'ENDIF',
+])
+
+/**
+ * Keywords are case-insensitive, names case-sensitive. A newline is a token: an `IF … THEN … ELSE …` on one line ends
+ * with the line. `&H` is hex BYTES (`$` is the DIM sigil). A `'` or REM comments to the end of the line.
+ */
+function lex(src) {
+  const out = []
+  let i = 0
+  while (i < src.length) {
+    const c = src[i]
+    if (c === '\n') {
+      if (out.length && out[out.length - 1].k !== 'eol') out.push({ k: 'eol', v: '\n' })
+      i++; continue
+    }
+    if (c === ' ' || c === '\t' || c === '\r') { i++; continue }
+    if (c === "'") { while (i < src.length && src[i] !== '\n') i++; continue }
+    if ((c === '&') && /[Hh]/.test(src[i + 1] ?? '')) {
+      let j = i + 2
+      while (j < src.length && /[0-9a-fA-F]/.test(src[j])) j++
+      const h = src.slice(i + 2, j)
+      if (!h.length || h.length % 2) {
+        throw new Error(`BASIC: &H${h} - a hex literal is whole BYTES, so it needs an even number of digits`)
+      }
+      const d = []
+      for (let k = 0; k < h.length; k += 2) d.push(parseInt(h.slice(k, k + 2), 16))
+      out.push({ k: 'hex', v: h, d }); i = j; continue
+    }
+    if (/[0-9]/.test(c)) {
+      let j = i; while (j < src.length && /[0-9._]/.test(src[j])) j++
+      const raw = src.slice(i, j).replace(/_/g, '')
+      out.push({ k: 'num', v: raw, n: Number(raw) }); i = j; continue
+    }
+    if (/[A-Za-z]/.test(c)) {
+      let j = i; while (j < src.length && /[A-Za-z0-9_]/.test(src[j])) j++
+      const w = src.slice(i, j)
+      const up = w.toUpperCase()
+      if (up === 'REM') { while (i < src.length && src[i] !== '\n') i++; continue }
+      out.push(KEYWORDS.has(up) ? { k: 'kw', v: up } : { k: 'name', v: w })
+      i = j; continue
+    }
+    const two = src.slice(i, i + 2)
+    if (two === '<=' || two === '>=' || two === '<>') { out.push({ k: 'op', v: two }); i += 2; continue }
+    if ('+-*/()<>=,:%$^'.includes(c)) { out.push({ k: 'op', v: c }); i++; continue }
+    throw new Error(`BASIC: what is ${JSON.stringify(c)}? (at ${i})`)
+  }
+  return out
+}
+
+// ── the parser: precedence climbing ──────────────────────────────────────────────────────────────────
+/** Binding power: comparisons loosest, then + -, then * /; `^` tightest, compile-time only, right-associative. */
+const BP = {
+  'OR': 1, 'AND': 2,
+  '=': 3, '<>': 3, '<': 3, '>': 3, '<=': 3, '>=': 3,
+  '+': 4, '-': 4,
+  '*': 5, '/': 5,
+  '^': 6,
+}
+const RIGHT = new Set(['^'])
+
+class Parser {
+  /** `cov`: a covenant's program, where the covenant's words are statements (compileCovenant). */
+  constructor(t, cov = false) { this.p = 0; this.t = t; this.cov = cov }
+  peek() { return this.t[this.p] }
+  peekAt(k) { return this.t[this.p + k] }
+  next() { return this.t[this.p++] }
+  eat(v) {
+    const t = this.peek()
+    if (t && (t.v === v)) { this.p++; return true }
+    return false
+  }
+  expect(v) { if (!this.eat(v)) throw new Error(`BASIC: expected ${v}, found ${this.peek()?.v ?? 'end'}`) }
+  atEnd() { return this.p >= this.t.length }
+
+  expr(min = 0) {
+    let left = this.atom()
+    for (;;) {
+      const t = this.peek()
+      if (!t || (t.k !== 'op' && t.k !== 'kw')) break
+      const bp = BP[t.v]
+      if (bp === undefined || bp < min) break
+      this.next()
+      const right = this.expr(RIGHT.has(t.v) ? bp : bp + 1)
+      left = { t: 'bin', op: t.v, l: left, r: right }
+    }
+    return left
+  }
+
+  atom() {
+    const t = this.next()
+    if (!t) throw new Error('BASIC: expression ended early')
+    if (t.k === 'num') return { t: 'num', v: t.n }
+    if (t.k === 'hex') return { t: 'bytes', d: t.d }
+    if (t.k === 'kw' && t.v === 'NOT') return { t: 'call', f: 'NOT', a: [this.atom()] }
+    if (t.v === '-') return { t: 'neg', e: this.atom() }
+    if (t.v === '(') { const e = this.expr(); this.expect(')'); return e }
+    if (t.k === 'name') {
+      if (this.eat('(')) {
+        // CHECKMULTISIG(sig1, sig2 BY key1, key2, key3): the signatures, BY, then the keys
+        if (t.v.toUpperCase() === 'CHECKMULTISIG') {
+          const isBy = (x) => x?.k === 'name' && x.v.toUpperCase() === 'BY'
+          const list = () => {
+            const xs = []
+            while (this.peek() && this.peek().v !== ')' && !isBy(this.peek())) { xs.push(this.expr()); if (!this.eat(',')) break }
+            return xs
+          }
+          const sigs = list()
+          if (!isBy(this.next())) throw new Error('BASIC: CHECKMULTISIG(sig1, sig2 BY key1, key2, key3): the keys follow BY')
+          const keys = list()
+          this.expect(')')
+          if (sigs.length > keys.length) throw new Error(`BASIC: CHECKMULTISIG with ${sigs.length} signatures but ${keys.length} keys`)
+          return { t: 'multisig', sigs, keys }
+        }
+        const args = []
+        if (!this.eat(')')) {
+          do { args.push(this.expr()) } while (this.eat(','))
+          this.expect(')')
+        }
+        return { t: 'call', f: t.v.toUpperCase(), a: args }
+      }
+      return { t: 'var', v: t.v }
+    }
+    throw new Error(`BASIC: ${t.v} cannot start an expression`)
+  }
+}
+
+// ── statements ───────────────────────────────────────────────────────────────────────────────────────
+// A field ({ name, width, bytes }) is a layout: `DIM v%5` is five bytes of the script read as a number, `t$20`
+// twenty raw bytes.
+
+/** `lineScoped`: an IF's arms end at the end of the line. A leading number is a line number, and is dropped. */
+function parseStmts(p, stopAt, lineScoped = false) {
+  const out = []
+  for (;;) {
+    p.eat(':')
+    let t = p.peek()
+    if (t && t.k === 'eol') {
+      if (lineScoped) break
+      while (p.peek()?.k === 'eol') p.next()
+      t = p.peek()
+    }
+    if (!t) break
+    if (t.k === 'kw' && stopAt.includes(t.v)) break
+    if (!lineScoped && t.k === 'num') { p.next(); continue }
+    if (t.k === 'kw' && t.v === 'LET') { p.next(); out.push(letStmt(p)); continue }
+    if (t.k === 'kw' && t.v === 'IF') { p.next(); out.push(ifStmt(p)); continue }
+    if (t.k === 'kw' && t.v === 'FOR') {
+      if (lineScoped) {
+        throw new Error('BASIC: a FOR cannot open inside an IF arm - an IF is line-scoped, so its arms ' +
+          'end where the line does, and a FOR does not. Put the FOR on its own line.')
+      }
+      p.next(); out.push(forStmt(p)); continue
+    }
+    if (t.k === 'kw' && t.v === 'NEXT') throw new Error('BASIC: a NEXT with no FOR to close')
+    if (t.k === 'kw' && t.v === 'VERIFY') { p.next(); out.push({ t: 'verify', e: p.expr() }); continue }
+    if (t.k === 'kw' && (t.v === 'END' || t.v === 'ENDIF')) {
+      throw new Error(`BASIC: ${t.v === 'END' ? 'END IF' : 'ENDIF'} with no open IF block to close` +
+        (p.cov ? ' (an ELSE IF chain is closed by one END IF)' : ''))
+    }
+    if (t.k === 'kw' && t.v === 'DIM') {
+      if (lineScoped) throw new Error('BASIC: DIM declares the script\'s layout - it cannot sit inside an IF')
+      p.next(); out.push(dimStmt(p)); continue
+    }
+    // VERSION SV 1 is the program's first line, taken off before the statements are read (parseSource)
+    if (t.k === 'name' && t.v.toUpperCase() === 'VERSION' && p.peekAt(1)?.k === 'name' && p.peekAt(2)?.k === 'num') {
+      throw new Error('BASIC: VERSION is said once, as the first statement')
+    }
+    if (p.cov) { const s = covenantStmt(p, t, lineScoped); if (s) { out.push(s); continue } }
+    // CODESEPARATOR: a signature after it signs the script from here on
+    if (t.k === 'name' && t.v.toUpperCase() === 'CODESEPARATOR' && (!p.peekAt(1) || p.peekAt(1).k === 'eol' || p.peekAt(1).v === ':')) {
+      p.next(); out.push({ t: 'codesep' }); continue
+    }
+    // INPUT, in any program: what the unlocking script pushes, bottom first
+    if (!p.cov && t.k === 'name' && t.v.toUpperCase() === 'INPUT' && p.peekAt(1)?.k === 'name') {
+      if (lineScoped) throw new Error('BASIC: INPUT names what a spend pushes: it cannot sit inside an IF')
+      p.next(); out.push(inputStmt(p)); continue
+    }
+    // OP name and PUSH value, as the plain listing writes them: an opcode by name, written as it is
+    if (t.k === 'name' && (t.v.toUpperCase() === 'OP' || t.v.toUpperCase() === 'PUSH') && p.peekAt(1) && p.peekAt(1).k !== 'eol'
+        && p.peekAt(1).v !== '=') {
+      if (lineScoped) throw new Error(`BASIC: ${t.v.toUpperCase()} writes an opcode as it is: it cannot sit inside an IF`)
+      p.next(); out.push(t.v.toUpperCase() === 'OP' ? opStmt(p) : { t: 'push', e: p.expr() }); continue
+    }
+    if (t.k === 'name') { out.push(letStmt(p)); continue }
+    throw new Error(`BASIC: ${t.v} cannot start a statement`)
+  }
+  return out
+}
+
+/** `x = …`, or `left, right = SPLIT(bytes, at)`: SPLIT is the one word that gives two values. */
+function letStmt(p) {
+  const n = p.next()
+  if (!n || n.k !== 'name') throw new Error('BASIC: LET wants a variable name')
+  if (p.eat(',')) {
+    const n2 = p.next()
+    if (!n2 || n2.k !== 'name') throw new Error('BASIC: two names on the left, and the second is missing')
+    if (n2.v === n.v) throw new Error(`BASIC: ${n.v}, ${n.v} = SPLIT(…) - the halves need different names`)
+    p.expect('=')
+    const e = p.expr()
+    if (e.t !== 'call' || e.f !== 'SPLIT' || e.a.length !== 2) {
+      throw new Error(`BASIC: ${n.v}, ${n2.v} = … needs SPLIT(bytes, at) on the right - it is the only ` +
+        'word that produces two values, a left half and a right half')
+    }
+    return { t: 'split', left: n.v, right: n2.v, of: e.a[0], at: e.a[1] }
+  }
+  p.expect('=')
+  return { t: 'let', name: n.v, e: p.expr() }
+}
+
+/** `IF c THEN … ELSE …` on one line, or a block closed by END IF when nothing follows THEN. */
+function ifStmt(p) {
+  const cond = p.expr()
+  p.expect('THEN')
+  if (p.peek()?.k === 'eol' || !p.peek()) {
+    const node = ifBlockArms(p, cond)
+    if (!p.eat('ENDIF')) {
+      if (!p.eat('END')) throw new Error('BASIC: an IF written as a block has to be closed by END IF')
+      if (!p.eat('IF')) throw new Error('BASIC: END on its own - did you mean END IF?')
+    }
+    return node
+  }
+  const thn = parseStmts(p, ['ELSE'], true)
+  const els = p.eat('ELSE') ? parseStmts(p, [], true) : []
+  return { t: 'if', cond, then: thn, else: els }
+}
+
+/**
+ * A block IF's arms, up to the END IF that closes them. In a covenant, `ELSE IF c THEN` ending its line goes on the
+ * chain, and the chain's one END IF closes it; it is the IF nested in the ELSE arm, so the Script is the same.
+ */
+function ifBlockArms(p, cond) {
+  const thn = parseStmts(p, ['ELSE', 'END', 'ENDIF'])
+  if (!p.eat('ELSE')) return { t: 'if', cond, then: thn, else: [] }
+  if (p.cov && p.peek()?.k === 'kw' && p.peek().v === 'IF') {
+    const at = p.p
+    p.next()
+    const c = p.expr()
+    if (p.eat('THEN') && (p.peek()?.k === 'eol' || !p.peek())) return { t: 'if', cond, then: thn, else: [ifBlockArms(p, c)] }
+    p.p = at                                                 // a one-line IF in the ELSE arm
+  }
+  return { t: 'if', cond, then: thn, else: parseStmts(p, ['END', 'ENDIF']) }
+}
+
+/** `DIM v%5, tag$20`: widths in bytes, 1 to 75, so each field is a one-byte-length push and the offsets hold. */
+function dimStmt(p) {
+  const fields = []
+  do {
+    const n = p.next()
+    if (!n || n.k !== 'name') throw new Error('BASIC: DIM wants a name - DIM v%5')
+    const sig = p.next()
+    if (!sig || (sig.v !== '%' && sig.v !== '$')) {
+      throw new Error(`BASIC: DIM ${n.v} needs a WIDTH - ${n.v}%5 for a five-byte number, ${n.v}$20 for ` +
+        'twenty raw bytes. A field is a layout, and a layout has a size.')
+    }
+    const w = p.next()
+    if (!w || w.k !== 'num' || !Number.isInteger(w.n) || w.n < 1 || w.n > 75) {
+      throw new Error(`BASIC: DIM ${n.v} - the width must be a whole number of bytes from 1 to 75 ` +
+        '(above 75 a push needs OP_PUSHDATA1, which moves every offset after it)')
+    }
+    fields.push({ name: n.v, width: w.n, bytes: sig.v === '$' })
+  } while (p.eat(','))
+  return { t: 'dim', fields }
+}
+
+/** `FOR i = <from> TO <to> [STEP <s>] … NEXT [i]`: unrolled at compile time, so the bounds must be known. */
+function forStmt(p) {
+  const n = p.next()
+  if (!n || n.k !== 'name') throw new Error('BASIC: FOR wants a counter name - FOR i = 0 TO 9')
+  p.expect('=')
+  const from = p.expr()
+  p.expect('TO')
+  const to = p.expr()
+  const step = p.eat('STEP') ? p.expr() : null
+  const body = parseStmts(p, ['NEXT'])
+  if (!p.eat('NEXT')) throw new Error(`BASIC: FOR ${n.v} is never closed by a NEXT`)
+  const after = p.peek()
+  if (after && after.k === 'name' && p.peekAt(1)?.v !== '=') {
+    p.next()
+    if (after.v !== n.v) throw new Error(`BASIC: NEXT ${after.v} closes a FOR ${after.v}, but the open loop is ${n.v}`)
+  }
+  return { t: 'for', name: n.v, from, to, step, body }
+}
+
+// ── emission ─────────────────────────────────────────────────────────────────────────────────────────
+// Comparisons are numbers (OP_NUMEQUAL, not OP_EQUAL): `0`, `-0` and a padded zero are one number.
+const CMP = {
+  '=': OP.OP_NUMEQUAL, '<>': OP.OP_NUMNOTEQUAL,
+  '<': OP.OP_LESSTHAN, '>': OP.OP_GREATERTHAN,
+  '<=': OP.OP_LESSTHANOREQUAL, '>=': OP.OP_GREATERTHANOREQUAL,
+}
+const ARITH = {
+  '+': OP.OP_ADD, '-': OP.OP_SUB, '*': OP.OP_MUL, '/': OP.OP_DIV,
+  'AND': OP.OP_BOOLAND, 'OR': OP.OP_BOOLOR,
+}
+
+/** The machine's own words: one opcode each. `SAMEBYTES` is OP_EQUAL, comparing byte strings, not `=`. */
+const WORD1 = {
+  ABS: OP.OP_ABS, NOT: OP.OP_NOT, NEGATE: OP.OP_NEGATE, ISTRUE: OP.OP_0NOTEQUAL,
+  BIN2NUM: OP.OP_BIN2NUM, INVERT: OP.OP_INVERT,
+  HASH256: OP.OP_HASH256, HASH160: OP.OP_HASH160,
+  SHA256: OP.OP_SHA256, SHA1: OP.OP_SHA1, RIPEMD160: OP.OP_RIPEMD160,
+}
+const WORD2 = {
+  MIN: OP.OP_MIN, MAX: OP.OP_MAX,
+  CAT: OP.OP_CAT, NUM2BIN: OP.OP_NUM2BIN, MOD: OP.OP_MOD,
+  BITAND: OP.OP_AND, BITOR: OP.OP_OR, BITXOR: OP.OP_XOR,
+  LSHIFT: OP.OP_LSHIFT, RSHIFT: OP.OP_RSHIFT,
+  LEFT: OP.OP_LEFT, RIGHT: OP.OP_RIGHT, LSHIFTNUM: OP.OP_LSHIFTNUM, RSHIFTNUM: OP.OP_RSHIFTNUM,
+  SAMEBYTES: OP.OP_EQUAL, CHECKSIG: OP.OP_CHECKSIG,
+}
+
+/** Compile statements onto `a`, a stack model that already exists. */
+function emitProgram(prog, a, consts, maxOps) {
+  const assigned = []
+  /** FOR counters: inside their body a compile-time constant, never a stack slot. */
+  const loopVars = new Map()
+  let unrolled = 0
+  let branchDepth = 0
+
+  /** trunc(x·y / 2^32) */
+  const fmul = () => { a.o(OP.OP_MUL, 2, ['_p']); a.num(BASIC_S); a.o(OP.OP_DIV, 2, ['_q']) }
+
+  /** Folding is in BigInt: its division truncates toward zero as OP_DIV does; a double does not past 2^53. */
+  const divz = (l, r) => {
+    if (r === 0n) throw new Error('BASIC: a division by zero the compiler can already see - the spend would fail')
+    return l / r
+  }
+  const SAFE = BigInt(Number.MAX_SAFE_INTEGER)
+  const SB = BigInt(BASIC_S)
+
+  /** An expression's value if knowable now, else undefined. Only for `^`, FOR bounds and FOR counters. */
+  function constEval(e) {
+    switch (e.t) {
+      case 'num': return BigInt(Math.round(e.v))
+      case 'bytes': return undefined
+      case 'var': {
+        const lv = loopVars.get(e.v)
+        if (lv !== undefined) return lv
+        if (Object.prototype.hasOwnProperty.call(consts, e.v)) return BigInt(Math.round(consts[e.v]))
+        return undefined
+      }
+      case 'neg': { const x = constEval(e.e); return x === undefined ? undefined : -x }
+      case 'bin': {
+        const l = constEval(e.l), r = constEval(e.r)
+        if (l === undefined || r === undefined) return undefined
+        switch (e.op) {
+          case '+': return l + r
+          case '-': return l - r
+          case '*': return l * r
+          case '/': return divz(l, r)
+          case '^': {
+            if (r < 0n) throw new Error(`BASIC: ${l} ^ ${r} - a negative power is not a whole number`)
+            if (r > 4096n) throw new Error(`BASIC: ${l} ^ ${r} - that exponent would build a number ` +
+              'nobody can carry in a script')
+            return l ** r
+          }
+          case 'AND': return (l !== 0n && r !== 0n) ? 1n : 0n
+          case 'OR': return (l !== 0n || r !== 0n) ? 1n : 0n
+          case '=': return l === r ? 1n : 0n
+          case '<>': return l !== r ? 1n : 0n
+          case '<': return l < r ? 1n : 0n
+          case '>': return l > r ? 1n : 0n
+          case '<=': return l <= r ? 1n : 0n
+          case '>=': return l >= r ? 1n : 0n
+        }
+        return undefined
+      }
+      case 'call': {
+        const v = e.a.map(constEval)
+        if (v.some(x => x === undefined)) return undefined
+        switch (e.f) {
+          case 'MIN': return v.length === 2 ? (v[0] < v[1] ? v[0] : v[1]) : undefined
+          case 'MAX': return v.length === 2 ? (v[0] > v[1] ? v[0] : v[1]) : undefined
+          case 'ABS': return v.length === 1 ? (v[0] < 0n ? -v[0] : v[0]) : undefined
+          case 'NOT': return v.length === 1 ? (v[0] === 0n ? 1n : 0n) : undefined
+          case 'FMUL': return v.length === 2 ? divz(v[0] * v[1], SB) : undefined
+          case 'FDIV': return v.length === 2 ? divz(v[0] * SB, v[1]) : undefined
+          case 'MOD': return v.length === 2 ? (divz(v[0], v[1]), v[0] % v[1]) : undefined
+          case 'WITHIN': return v.length === 3 ? ((v[0] >= v[1] && v[0] < v[2]) ? 1n : 0n) : undefined
+        }
+        return undefined
+      }
+    }
+  }
+
+  /** No constant folding here: the script says what the program says. */
+  function emit(e) {
+    switch (e.t) {
+      case 'num': a.num(Math.round(e.v)); return
+      case 'var': {
+        const lv = loopVars.get(e.v)
+        if (lv !== undefined) {
+          if (lv > SAFE || lv < -SAFE) {
+            throw new Error(`BASIC: the FOR counter ${e.v} has reached ${lv}, which is past what this ` +
+              'compiler will push as a literal')
+          }
+          a.num(Number(lv)); return
+        }
+        if (Object.prototype.hasOwnProperty.call(consts, e.v)) { a.num(Math.round(consts[e.v])); return }
+        // VER, the spending transaction's version, 4 bytes; DEPTH, how many items the stack holds here
+        if ((e.v === 'VER' || e.v === 'DEPTH') && !a.st.includes(e.v)) {
+          a.o(e.v === 'VER' ? OP.OP_VER : OP.OP_DEPTH, 0, ['_t']); return
+        }
+        a.pick(e.v, '_t')
+        return
+      }
+      case 'neg': a.num(0); emit(e.e); a.bin(OP.OP_SUB, '_t'); return
+      case 'bin': {
+        if (e.op === '^') {                                // no power opcode: the one thing worked out here
+          const k = constEval(e)
+          if (k === undefined) {
+            throw new Error('BASIC: ^ is worked out at COMPILE time, and one side of this one is not ' +
+              'known until the script runs. Script has no power opcode, so there is nothing to emit - ' +
+              'use a FOR whose counter supplies the exponent.')
+          }
+          if (k > SAFE || k < -SAFE) {
+            throw new Error(`BASIC: ${k} is past what this compiler will push as a literal - beyond ` +
+              'the safe-integer range `snum` counts in doubles, and the script would carry a number ' +
+              'that is close to the answer rather than the answer')
+          }
+          a.num(Number(k)); return
+        }
+        emit(e.l); emit(e.r)
+        if (ARITH[e.op] !== undefined) { a.bin(ARITH[e.op], '_t'); return }
+        if (CMP[e.op] !== undefined) { a.bin(CMP[e.op], '_t'); return }
+        throw new Error(`BASIC: no opcode for ${e.op}`)
+      }
+      case 'call': {
+        const f = e.f
+        const need = (n) => {
+          if (e.a.length !== n) throw new Error(`BASIC: ${f} takes ${n} argument(s), got ${e.a.length}`)
+        }
+        if (f === 'FMUL') { need(2); emit(e.a[0]); emit(e.a[1]); fmul(); a.rename('_t'); return }
+        if (f === 'FDIV') { need(2); emit(e.a[0]); fdiv0(e.a[1]); return }
+        // OP_SIZE keeps its argument, so as a function it is OP_SIZE then OP_NIP
+        if (f === 'SIZE') {
+          need(1); emit(e.a[0]); a.o(OP.OP_SIZE, 0, ['_sz'])
+          a.raw(op(OP.OP_NIP), 0, []); a.st.splice(a.st.length - 2, 1); a.rename('_t'); return
+        }
+        if (WORD1[f] !== undefined) { need(1); emit(e.a[0]); a.o(WORD1[f], 1, ['_t']); return }
+        if (WORD2[f] !== undefined) { need(2); emit(e.a[0]); emit(e.a[1]); a.bin(WORD2[f], '_t'); return }
+        if (f === 'WITHIN') {
+          need(3); emit(e.a[0]); emit(e.a[1]); emit(e.a[2]); a.o(OP.OP_WITHIN, 3, ['_t']); return
+        }
+        // SUBSTR(x, from, length): the bytes of x from `from`, that many
+        if (f === 'SUBSTR') {
+          need(3); emit(e.a[0]); emit(e.a[1]); emit(e.a[2]); a.o(OP.OP_SUBSTR, 3, ['_t']); return
+        }
+        // PICK(n): a copy of the item n deep, n worked out as the script runs
+        if (f === 'PICK') { need(1); emit(e.a[0]); a.o(OP.OP_PICK, 1, ['_t']); return }
+        if (f === 'SPLIT') {
+          throw new Error('BASIC: SPLIT gives back TWO values - a left half and a right half - so it ' +
+            'needs two names: left, right = SPLIT(bytes, at)')
+        }
+        throw new Error(`BASIC: no such word - ${f}`)
+      }
+      // CHECKMULTISIG(sig1, sig2 BY key1, key2, key3): the item it takes and ignores, the signatures and their
+      // count, the keys and theirs
+      case 'multisig': {
+        a.num(0, '_dummy')
+        for (const s of e.sigs) emit(s)
+        a.num(e.sigs.length, '_m')
+        for (const k of e.keys) emit(k)
+        a.num(e.keys.length, '_n')
+        a.o(OP.OP_CHECKMULTISIG, e.sigs.length + e.keys.length + 3, ['_t'])
+        return
+      }
+      case 'bytes': {
+        a.raw(e.d.length <= 75 ? { op: e.d.length, data: e.d }
+          : { op: OP.OP_PUSHDATA1, data: e.d }, 0, ['_h'])
+        return
+      }
+    }
+  }
+  /** FDIV(x, y) = trunc(x·2^32 / y): x is scaled before y arrives. */
+  function fdiv0(divisor) {
+    a.num(BASIC_S); a.o(OP.OP_MUL, 2, ['_p'])
+    emit(divisor)
+    a.o(OP.OP_DIV, 2, ['_t'])
+  }
+
+  /** Which variables a block assigns: needed before either arm is emitted, to balance them. */
+  function assignedBy(ss, into) {
+    for (const s of ss) {
+      if (s.t === 'let') into.add(s.name)
+      else if (s.t === 'split') { into.add(s.left); into.add(s.right) }
+      else if (s.t === 'for') assignedBy(s.body, into)
+      else if (s.t === 'dim' || s.t === 'verify' || s.t === 'codesep') continue
+      else { assignedBy(s.then, into); assignedBy(s.else, into) }
+    }
+  }
+
+  /**
+   * A re-assigned variable's old slot is rolled out and dropped (OP_NIP when it is just below), so the stack does
+   * not grow with each assignment. Only outside a branch: armReturn drops by length above the arm's entry.
+   */
+  function coalesce(name) {
+    if (branchDepth > 0) return
+    for (;;) {
+      const stale = a.st.indexOf(name)
+      if (stale < 0 || stale === a.st.lastIndexOf(name)) return
+      if (a.st.length - 1 - stale === 1) { a.raw(op(OP.OP_NIP), 0, []); a.st.splice(stale, 1); continue }
+      a.raw(PN(a.st.length - 1 - stale), 0, ['_d'])
+      a.raw(op(OP.OP_ROLL), 1, [])
+      a.st.splice(stale, 1); a.st.push('_stale')
+      a.o(OP.OP_DROP, 1, [])
+    }
+  }
+
+  function run(ss) {
+    for (const s of ss) {
+      if (s.t === 'let') {
+        if (Object.prototype.hasOwnProperty.call(consts, s.name)) {
+          throw new Error(`BASIC: ${s.name} is a compile-time constant and cannot be assigned`)
+        }
+        if (loopVars.has(s.name)) {
+          throw new Error(`BASIC: ${s.name} is a FOR counter - it is a constant inside the loop body, ` +
+            'because the loop is laid down at compile time and there is nothing left to increment')
+        }
+        emit(s.e)
+        a.rename(s.name)
+        coalesce(s.name)
+        if (!assigned.includes(s.name)) assigned.push(s.name)
+        continue
+      }
+      if (s.t === 'verify') { emit(s.e); a.o(OP.OP_VERIFY, 1, []); continue }
+      if (s.t === 'codesep') { a.raw(op(OP.OP_CODESEPARATOR), 0, []); continue }
+      if (s.t === 'split') {
+        emit(s.of); emit(s.at)
+        a.o(OP.OP_SPLIT, 2, [s.left, s.right])
+        coalesce(s.left); coalesce(s.right)
+        for (const n of [s.left, s.right]) if (!assigned.includes(n)) assigned.push(n)
+        continue
+      }
+      if (s.t === 'for') { unrollFor(s); continue }
+      if (s.t === 'dim') {
+        throw new Error('BASIC: every DIM must come before the first statement that runs - the layout is ' +
+          'fixed before anything can read it, because the offsets it sets are baked into the script')
+      }
+      // the branch: both arms return the union of what either assigns, in one order, so the stack agrees after
+      const names = new Set()
+      assignedBy(s.then, names); assignedBy(s.else, names)
+      const list = [...names]
+      for (const n of list) {
+        if (!a.st.includes(n)) {
+          throw new Error(`BASIC: ${n} is assigned inside an IF but does not exist before it - ` +
+            'give it a value first, or both arms have nothing to agree about')
+        }
+      }
+      emit(s.cond)
+      a.ifBegin()
+      branchDepth++
+      run(s.then)
+      if (list.length) a.armReturn(list)
+      a.elseArm()
+      run(s.else)
+      if (list.length) a.armReturn(list)
+      branchDepth--
+      a.endIf()
+      for (const n of list) if (!assigned.includes(n)) assigned.push(n)
+      for (const n of list) coalesce(n)
+    }
+  }
+
+  /** FOR … NEXT, laid down once per trip with the counter substituted; the trips are counted before any opcode. */
+  function unrollFor(s) {
+    const what = `FOR ${s.name}`
+    if (loopVars.has(s.name)) throw new Error(`BASIC: ${what} is already open - a nested loop needs its own counter`)
+    const clash = Object.prototype.hasOwnProperty.call(consts, s.name) ? 'constant'
+      : a.st.includes(s.name) ? 'variable' : ''
+    if (clash) {
+      throw new Error(`BASIC: ${what} would shadow the ${clash} ${s.name} that already exists - a counter ` +
+        'quietly hiding a real value is how a name comes to read the wrong thing. Pick another letter.')
+    }
+    const bound = (e, which) => {
+      const v = constEval(e)
+      if (v === undefined) {
+        throw new Error(`BASIC: ${what} - the ${which} has to be known at COMPILE time. Script has no ` +
+          'runtime loop, so the body is laid down trip by trip and the count must be a number now, not ' +
+          'a value that will only exist while the script runs.')
+      }
+      return v
+    }
+    const from = bound(s.from, 'start'), to = bound(s.to, 'end')
+    const step = s.step ? bound(s.step, 'STEP') : 1n
+    if (step === 0n) throw new Error(`BASIC: ${what} STEP 0 - a counter that never advances has no trip count`)
+
+    const inner = new Set()
+    assignedBy(s.body, inner)
+    if (inner.has(s.name)) {
+      throw new Error(`BASIC: ${s.name} is the ${what} counter and the loop is unrolled, so inside the ` +
+        'body it is a constant. Assigning it would change nothing at all - use another variable.')
+    }
+
+    const span = to - from
+    const trips = (step > 0n ? span >= 0n : span <= 0n) ? span / step + 1n : 0n
+    if (trips > BigInt(maxOps)) {
+      throw new Error(`BASIC: ${what} unrolls ${trips} times, past the fuse of ${maxOps}. Script grows ` +
+        'linearly with the work - raise env.maxOps only once you have priced what comes out.')
+    }
+    for (let i = from; step > 0n ? i <= to : i >= to; i += step) {
+      loopVars.set(s.name, i)
+      run(s.body)
+      unrolled++
+      if (a.ops.length > maxOps) {
+        loopVars.delete(s.name)
+        throw new Error(`BASIC: ${what} has laid down ${a.ops.length} opcodes, past the fuse of ${maxOps}`)
+      }
+    }
+    loopVars.delete(s.name)
+  }
+
+  run(prog)
+  return { assigned, unrolled }
+}
+
+/**
+ * The target a program names by its first line: `VERSION SV 1` for a jetmora thread, nothing for BSV mainnet. A line
+ * number before it is dropped, as before any statement. → { target: 'thread', used: tokens it took } or null
+ */
+function versionLine(tokens) {
+  let i = 0
+  while (tokens[i]?.k === 'eol') i++
+  if (tokens[i]?.k === 'num' && tokens[i + 1]?.k === 'name' && tokens[i + 1].v.toUpperCase() === 'VERSION') i++
+  const [v, f, r, end] = tokens.slice(i, i + 4)
+  if (!(v?.k === 'name' && v.v.toUpperCase() === 'VERSION' && f?.k === 'name')) return null
+  if (!/^[A-Z0-9]{2}$/.test(f.v) || r?.k !== 'num' || !Number.isInteger(r.n) || (end && end.k !== 'eol')) {
+    throw new Error('BASIC: VERSION names an instruction set and its revision: VERSION SV 1')
+  }
+  if (f.v !== 'SV' || r.n !== 1) {
+    throw new Error(`BASIC: VERSION ${f.v} ${r.n}: this compiler writes Bitcoin Script, for BSV mainnet (no VERSION line) ` +
+      'or for a jetmora thread (VERSION SV 1)')
+  }
+  return { target: 'thread', used: i + 3 }
+}
+
+/** A program's statements, and its target: 'thread' when its first line is VERSION SV 1, else 'mainnet'. */
+function parseSource(src, cov = false) {
+  const tokens = lex(src)
+  const version = versionLine(tokens)
+  const p = new Parser(version ? tokens.slice(version.used) : tokens, cov)
+  const prog = parseStmts(p, [])
+  if (!p.atEnd()) throw new Error(`BASIC: stopped making sense at ${p.peek()?.v}`)
+  return { prog, target: version ? version.target : 'mainnet' }
+}
+const parseProgram = (src, cov = false) => parseSource(src, cov).prog
+
+/**
+ * Compile a program against a stack that already exists.
+ * env: { stack?: names bottom first, consts?: { name: number }, maxOps?: the unroll fuse (500,000) }
+ * The program's INPUT lines, first, name what the unlocking script pushes, below `env.stack`; its OP and PUSH lines,
+ * last, are written as they are, after which nothing knows where its variables are (`stack` is then null).
+ * → { ops: chunks, stack, assigned, unrolled, target }; `toBytes(ops)` is the script. For a jetmora thread (VERSION
+ * SV 1) the ops start with the declaration's chunks, which the thread's judge steps over.
+ */
+export function compileBasic(src, env = {}) {
+  const { prog, target } = parseSource(src)
+  if (prog.some(s => s.t === 'dim')) {
+    throw new Error('BASIC: DIM declares a state LAYOUT inside a covenant\'s own script, which needs ' +
+      'the field offset and the peel and rebuild around it - compile it with compileState, not compileBasic')
+  }
+  const inputs = []
+  let k = 0
+  for (; k < prog.length && prog[k].t === 'input'; k++) inputs.push(...prog[k].items)
+  const tailFrom = prog.findIndex((s) => s.t === 'op' || s.t === 'push')
+  const body = prog.slice(k, tailFrom < 0 ? prog.length : tailFrom)
+  const tail = tailFrom < 0 ? [] : prog.slice(tailFrom)
+  if (body.some((s) => s.t === 'input')) throw new Error('BASIC: every INPUT comes before the first statement that runs')
+  if (tail.some((s) => s.t !== 'op' && s.t !== 'push')) {
+    throw new Error('BASIC: after an OP or PUSH line only OP and PUSH lines may follow: the compiler no longer knows ' +
+      'where its variables are')
+  }
+  const names = inputs.map((i) => i.name)
+  if (new Set(names).size !== names.length) throw new Error('BASIC: an INPUT named twice')
+  // what a typed INPUT says is checked, as a covenant's: a width of bytes, a number of at most so many
+  const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v }), C = (f, ...x) => ({ t: 'call', f, a: x })
+  const pre = []
+  for (const i of inputs) {
+    if (i.bytes) { if (i.width !== null) pre.push({ t: 'verify', e: { t: 'bin', op: '=', l: C('SIZE', V(i.name)), r: N(i.width) } }); continue }
+    pre.push({ t: 'verify', e: { t: 'bin', op: '<=', l: C('SIZE', V(i.name)), r: N(i.width) } })
+    pre.push({ t: 'let', name: i.name, e: C('BIN2NUM', V(i.name)) })
+  }
+  const a = new Asm([...names, ...(env.stack ?? [])])
+  const r = emitProgram([...pre, ...body], a, env.consts ?? {}, env.maxOps ?? 500_000)
+  const written = tail.map((s) => {
+    if (s.t === 'op') return op(s.code)
+    if (s.e.t === 'bytes') return pushData(s.e.d)
+    const v = s.e.t === 'num' ? s.e.v : s.e.t === 'neg' && s.e.e.t === 'num' ? -s.e.e.v : NaN
+    if (!Number.isInteger(v)) throw new Error('BASIC: PUSH takes a number or &H bytes, as it is')
+    return v === -1 ? op(OP.OP_1NEGATE) : v >= 1 && v <= 16 ? op(OP.OP_1 + v - 1) : PN(v)
+  })
+  const head = target === 'thread' ? DECLARATION_CHUNKS : []
+  return { ops: [...head, ...smaller(a.ops), ...written], stack: tail.length ? null : a.st, assigned: r.assigned, unrolled: r.unrolled, target }
+}
+
+// ── DIM: the state layer ─────────────────────────────────────────────────────────────────────────────
+// A covenant carries its state in its own locking script, PRE ‖ <w0>f0 ‖ … ‖ <wN>fN ‖ SUF, and reads it back by
+// splitting its scriptCode at constant offsets. PRE runs to the first field's DATA (its push opcode included); SUF
+// is the rest, the code itself.
+
+/** The varint BIP143 puts in front of a scriptCode of this length. */
+export const scriptCodeVarIntSize = (len) => (len < 253 ? 1 : len < 65536 ? 3 : 5)
+
+/** The largest magnitude a `%width` field holds: sign-magnitude, one bit for the sign. */
+export const fieldMax = (width) => 2 ** (8 * width - 1) - 1
+
+const pushBytes = (d) => ({ op: d.length, data: d })
+
+/** A state's fields as the literal pushes at the head of the locking script; a value too large is refused. */
+export function stateChunks(layout, values) {
+  return layout.map(f => {
+    const v = values[f.name]
+    if (v === undefined) throw new Error(`BASIC: no value for the field ${f.name}`)
+    if (f.bytes) {
+      if (!Array.isArray(v)) throw new Error(`BASIC: ${f.name} is a $ field - it wants ${f.width} raw bytes`)
+      if (v.length !== f.width) throw new Error(`BASIC: ${f.name} is ${v.length} bytes, but DIM says ${f.width}`)
+      return pushBytes(v)
+    }
+    if (typeof v !== 'number' || !Number.isInteger(v)) throw new Error(`BASIC: ${f.name} wants a whole number`)
+    if (Math.abs(v) > fieldMax(f.width)) {
+      throw new Error(`BASIC: ${f.name} = ${v} does not fit in ${f.width} bytes (max ±${fieldMax(f.width)}) - ` +
+        'widen the DIM, because truncating it silently is how a covenant comes to disagree with itself')
+    }
+    return pushBytes(fixedField(v, f.width))
+  })
+}
+
+/**
+ * Compile a program that reads and writes the script's own state: the peel leaves every field a named slot, the
+ * program runs, and the rebuild gathers the fields by name (a re-assigned field moves to the top of the stack).
+ * env: { fieldOffset: where the first field's data starts in the scriptCode, stack?, consts?, maxOps? }
+ * → { layout, peel, body, rebuild, ops (all three), stack, assigned, unrolled }
+ */
+export function compileState(src, env) {
+  const { prog, target } = parseSource(src)
+  if (target === 'thread') {
+    throw new Error('BASIC: compileState compiles a part of a script, and VERSION names the whole: compile the program with ' +
+      'compileBasic or compileCovenant')
+  }
+  const layout = []
+  const body = []
+  let running = false
+  for (const s of prog) {
+    if (s.t !== 'dim') { running = true; body.push(s); continue }
+    if (running) {
+      throw new Error('BASIC: every DIM must come before the first statement that runs - the layout is ' +
+        'fixed before anything can read it')
+    }
+    for (const f of s.fields) {
+      if (f.name === 'PRE' || f.name === 'SUF') {
+        throw new Error(`BASIC: PRE and SUF are the script either side of the fields - ${f.name} is taken`)
+      }
+      if (layout.some(g => g.name === f.name)) throw new Error(`BASIC: ${f.name} is DIMmed twice`)
+      layout.push(f)
+    }
+  }
+  if (!layout.length) throw new Error('BASIC: compileState needs at least one DIM - that is what it compiles')
+
+  const a = new Asm([...(env.stack ?? []), 'scriptCode'])
+  const swap = () => {
+    a.raw(op(OP.OP_SWAP), 0, [])
+    const n = a.st.length
+    const t = a.st[n - 1]; a.st[n - 1] = a.st[n - 2]; a.st[n - 2] = t
+  }
+  const nip = () => { a.raw(op(OP.OP_NIP), 0, []); a.st.splice(a.st.length - 2, 1) }
+  /** OP_ROLL, except that rolling the top onto itself is two bytes for nothing. */
+  const rollUp = (name) => { if (a.depth(name) !== 0) a.roll(name) }
+
+  // the peel: every field but the first has its own one-byte push opcode to cut away
+  a.num(env.fieldOffset)
+  a.o(OP.OP_SPLIT, 2, ['PRE', '_rest'])
+  layout.forEach((f, i) => {
+    if (i > 0) { a.o(OP.OP_1, 0, ['_1']); a.o(OP.OP_SPLIT, 2, ['_pfx', '_rest']); nip() }
+    a.num(f.width)
+    a.o(OP.OP_SPLIT, 2, [f.name, '_rest'])
+    if (!f.bytes) { swap(); a.o(OP.OP_BIN2NUM, 1, [f.name]); swap() }
+  })
+  a.rename('SUF')
+  const peel = a.ops.slice()
+
+  // the body
+  const r = emitProgram(body, a, env.consts ?? {}, env.maxOps ?? 500_000)
+  for (const n of ['PRE', 'SUF']) {
+    if (r.assigned.includes(n)) throw new Error(`BASIC: ${n} is the script itself - assigning it would ` +
+      'rewrite the covenant rather than its state')
+  }
+  const bodyOps = a.ops.slice(peel.length)
+
+  // the rebuild: a $ field's width is checked only when the program assigned it
+  const seal = (f) => {
+    if (!f.bytes) { a.num(f.width); a.o(OP.OP_NUM2BIN, 2, [f.name]); return }
+    if (r.assigned.includes(f.name)) {
+      a.o(OP.OP_SIZE, 0, ['_sz']); a.num(f.width); a.o(OP.OP_EQUALVERIFY, 2, [])
+    }
+  }
+  for (let i = layout.length - 1; i > 0; i--) {
+    rollUp(layout[i].name); seal(layout[i]); a.o(OP.OP_TOALTSTACK, 1, [])
+  }
+  rollUp('PRE')
+  rollUp(layout[0].name)
+  seal(layout[0])
+  a.o(OP.OP_CAT, 2, ['_s'])
+  for (let i = 1; i < layout.length; i++) {
+    a.raw(pushBytes([layout[i].width]), 0, ['_w'])
+    a.o(OP.OP_CAT, 2, ['_s'])
+    a.o(OP.OP_FROMALTSTACK, 0, ['_f'])
+    a.o(OP.OP_CAT, 2, ['_s'])
+  }
+  rollUp('SUF')
+  a.o(OP.OP_CAT, 2, ['script'])
+
+  // the body in fewer bytes; the peel and the rebuild as 1.1 beta writes them
+  const rebuild = a.ops.slice(peel.length + bodyOps.length)
+  const code = smaller(bodyOps)
+  return {
+    layout, peel, body: code, rebuild,
+    ops: [...peel, ...code, ...rebuild], stack: a.st, assigned: r.assigned, unrolled: r.unrolled,
+  }
+}
+
+// ── the covenant (1.1 beta) ──────────────────────────────────────────────────────────────────────────
+// A covenant compiled whole, its rules stated in its own program:
+//
+//   the state    the DIM fields, pushed at the head of the script and dropped: the program reads them from the
+//                script code in the checked preimage, the only copy a miner has verified
+//   the frame    OP_PUSH_TX checks the preimage the spend pushed; then the frame reads from it what the program
+//                needs: the outputs' hash, the spent output's value and, where a word needs them, the lock time,
+//                the sequence and TXID; then the script code, peeled into PRE, the fields and SUF
+//   the program  its INPUTs checked and bound, then its statements
+//   the bind     HASH256 of the outputs it stated, then the spender's own, against the outputs' hash; the stack is
+//                cleared to that one result
+//
+// The words (statements only in a covenant, so 1.0's programs read as they did):
+//   INPUT key$33, n%2, data$         what every spend pushes, in this order: `$33` exactly 33 bytes, `$` any length,
+//                                    `%2` a number of at most 2 bytes (`%` at most 8), read as BIN2NUM reads it
+//   OUTPUT n = THIS [WITH f = v, …]  output n is this script, its fields as they stand but f = v, holding the
+//                                    satoshis of the output spent
+//   OUTPUT n = PAY amount TO key     output n pays amount satoshis to key's address, key a public key (P2PKH)
+//   SIGNED BY key                    the spend carries a signature by key: one signature, whichever key asks
+//   NOT BEFORE t                     the lock time is at least t and of t's kind (below 500,000,000 a block
+//                                    height, from there a time), and the sequence is not final
+//   TXID                             the transaction the spent output sits in, as its bytes run in the outpoint
+//   ELSE IF c THEN                   at the end of its line, goes on a block IF's chain; one END IF closes the chain
+//
+// Outputs are numbered from 0 on each path through the program; the spender's own outputs follow them. A spend
+// pushes, bottom first: the signature (when the program says SIGNED BY), each INPUT, the spender's outputs
+// serialized, and the preimage, made with SIGHASH_ALL | FORKID.
+//
+// For a jetmora thread (VERSION SV 1), a tick pushes the same, the preimage its judge builds (spec §3, the BIP143
+// layout, type 0x01), and a signature carries the type byte 0x01. Two words read what a thread has:
+//   NOT BEFORE t                     the tick index, nSequence read as an unsigned number, is at least t
+//   OUTPUT n = PAY amount TO key     output n has the value amount, locked to key by an SV pay-to-key-hash lock
+//
+// Each word compiles to the program it stands for, in 1.0's words, and the stack model places it. Their Script
+// is that of hand-written covenants: BRC-226's replicate (THIS WITH, PAY) and transfer (SIGNED BY), grafverse's
+// basicCovenant.ts (the bind) and oxoSeatFrame.ts (the lock time widened to five bytes, the sequence compared as
+// bytes, as a number `ffffffff` would read as less than `fffffffe`).
+
+/** OP_PUSH_TX's public keys, a = 0x11…11 and k = 0x22…22, and what follows from them (grafverse pushtx.ts). */
+const PUSHTX = Object.freeze({
+  Q: '034f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa',
+  rDer: '0220466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27',
+  raLE: 'ff2124d658a1d062565b70e9ce3f5dd2007787210f479d9f683773d22417233c',
+  nLE: '414136d08c5ed2bf3ba048afe6dcaebafeffffffffffffffffffffffffffffff00',
+  kInvLE: '5ce5f9aa4d120993bb99d9410bdf471ad0f2772bebbc9be31d946f64957f63c400',
+})
+/** The sighash type the frame's signature carries, and so the preimage a spend pushes. */
+export const COVENANT_SCOPE = 0x41
+/** The same on a jetmora thread: SIGHASH_ALL, whose one algorithm there is BIP143's layout (spec §3.0a). */
+export const THREAD_SCOPE = 0x01
+const hexBytes = (h) => (h.match(/../g) ?? []).map(x => parseInt(x, 16))
+
+/** A push of any length: OP_0 for none, then direct, PUSHDATA1, PUSHDATA2, PUSHDATA4. */
+export function pushData(d) {
+  const data = Array.from(d)
+  if (data.length === 0) return op(OP.OP_0)
+  if (data.length <= 75) return { op: data.length, data }
+  if (data.length <= 0xff) return { op: OP.OP_PUSHDATA1, data }
+  if (data.length <= 0xffff) return { op: OP.OP_PUSHDATA2, data }
+  return { op: OP.OP_PUSHDATA4, data }
+}
+const p1 = (b) => ({ op: 1, data: [b] })
+
+/** Reverses the top item, `len` bytes exactly. */
+function reverseOps(len) {
+  const out = []
+  for (let i = 0; i < len - 1; i++) out.push(op(OP.OP_1), op(OP.OP_SPLIT))
+  for (let i = 0; i < len - 1; i++) out.push(op(OP.OP_SWAP), op(OP.OP_CAT))
+  return out
+}
+
+/**
+ * The preimage on top is the spend's own, or the spend fails; it stays on top. The script derives the signature
+ * s = k⁻¹(e + r·a) mod n over e = HASH256(preimage), writes it as minimal DER, and checks it against Q = a·G. Its type
+ * byte is the scope: BSV's 0x41, or a thread's 0x01.
+ */
+function pushTxVerifyOps(scope = COVENANT_SCOPE) {
+  const c = Object.fromEntries(Object.entries(PUSHTX).map(([k, v]) => [k, hexBytes(v)]))
+  return [
+    op(OP.OP_DUP),
+    op(OP.OP_HASH256), ...reverseOps(32), p1(0x00), op(OP.OP_CAT), op(OP.OP_BIN2NUM),
+    pushData(c.raLE), op(OP.OP_ADD), pushData(c.nLE), op(OP.OP_MOD),
+    pushData(c.kInvLE), op(OP.OP_MUL), pushData(c.nLE), op(OP.OP_MOD),
+    op(OP.OP_SIZE), p1(33), op(OP.OP_SWAP), op(OP.OP_SUB), op(OP.OP_TOALTSTACK),
+    p1(33), op(OP.OP_NUM2BIN), ...reverseOps(33),
+    op(OP.OP_FROMALTSTACK), op(OP.OP_SPLIT), op(OP.OP_NIP),
+    op(OP.OP_SIZE), op(OP.OP_SWAP), op(OP.OP_CAT),
+    p1(0x02), op(OP.OP_SWAP), op(OP.OP_CAT),
+    pushData(c.rDer), op(OP.OP_SWAP), op(OP.OP_CAT),
+    op(OP.OP_SIZE), op(OP.OP_SWAP), op(OP.OP_CAT),
+    p1(0x30), op(OP.OP_SWAP), op(OP.OP_CAT),
+    p1(scope), op(OP.OP_CAT),
+    pushData(c.Q), op(OP.OP_CHECKSIG), op(OP.OP_VERIFY),
+  ]
+}
+
+/** `width` bytes, `fromEnd` bytes from the preimage's end: BIP143 puts the last fields at fixed distances there. */
+const tailOps = (fromEnd, width) => [
+  op(OP.OP_SIZE), p1(fromEnd), op(OP.OP_SUB), op(OP.OP_SPLIT), op(OP.OP_NIP), p1(width), op(OP.OP_SPLIT), op(OP.OP_DROP),
+]
+/** From the preimage on top, each leaves one field in its place. */
+const PREIMAGE = {
+  _ho: () => tailOps(40, 32),
+  _v8: () => tailOps(52, 8),
+  _seq: () => tailOps(44, 4),
+  _lock: () => [...tailOps(8, 4), p1(0x00), op(OP.OP_CAT), op(OP.OP_BIN2NUM)],
+  // a thread's tick index, nSequence, widened to five bytes as the lock time is, so ffffffff reads as itself
+  _tick: () => [...tailOps(44, 4), p1(0x00), op(OP.OP_CAT), op(OP.OP_BIN2NUM)],
+  TXID: () => [p1(68), op(OP.OP_SPLIT), op(OP.OP_NIP), p1(32), op(OP.OP_SPLIT), op(OP.OP_DROP)],
+  scriptCode: () => [p1(104), op(OP.OP_SPLIT), op(OP.OP_NIP), op(OP.OP_SIZE), p1(52), op(OP.OP_SUB), op(OP.OP_SPLIT), op(OP.OP_DROP)],
+}
+
+/** The covenant's statements, read only where the program is a covenant's. */
+function covenantStmt(p, t, lineScoped) {
+  const w = (k) => k?.k === 'name' ? k.v.toUpperCase() : undefined
+  const next = p.peekAt(1)
+  if (w(t) === 'INPUT' && next?.k === 'name') {
+    if (lineScoped) throw new Error('BASIC: INPUT names what a spend pushes: it cannot sit inside an IF')
+    p.next(); return inputStmt(p)
+  }
+  if (w(t) === 'OUTPUT' && next?.k === 'num') { p.next(); return outputStmt(p) }
+  if (w(t) === 'SIGNED' && w(next) === 'BY') { p.next(); p.next(); return { t: 'signed', key: p.expr() } }
+  if (t.k === 'kw' && t.v === 'NOT' && w(next) === 'BEFORE') { p.next(); p.next(); return { t: 'notbefore', e: p.expr() } }
+  return null
+}
+
+/** `OP ROLL`: an opcode by its name. Never a NOP (relay policy refuses a script that runs one), nor a push (PUSH). */
+function opStmt(p) {
+  const a = p.next(), b = p.peek()
+  // a name that begins with a digit, 2DUP or 1ADD, comes as a number and a name
+  const name = (a.k === 'num' && b?.k === 'name' ? (p.next(), `${a.v}${b.v}`) : String(a.v)).toUpperCase()
+  const code = OP[`OP_${name}`]
+  if (code === undefined) throw new Error(`BASIC: OP ${name}: no opcode BSV runs has that name`)
+  if ([OP.OP_NOP1, OP.OP_CHECKLOCKTIMEVERIFY, OP.OP_CHECKSEQUENCEVERIFY, OP.OP_NOP9, OP.OP_NOP10].includes(code)) {
+    throw new Error(`BASIC: OP ${name}: relay policy refuses a script that runs it, so this compiler never writes it`)
+  }
+  if (code >= OP.OP_PUSHDATA1 && code <= OP.OP_PUSHDATA4) throw new Error(`BASIC: OP ${name}: a push is written PUSH and its value`)
+  return { t: 'op', code }
+}
+
+/** `INPUT key$33, n%2, data$`, as jetBASIC writes it. */
+function inputStmt(p) {
+  const items = []
+  do {
+    const n = p.next()
+    if (!n || n.k !== 'name') throw new Error('BASIC: INPUT wants a name: INPUT key$33, n%2')
+    const sig = p.next()
+    if (!sig || (sig.v !== '$' && sig.v !== '%')) {
+      throw new Error(`BASIC: INPUT ${n.v} needs a sigil: ${n.v}$ for bytes, ${n.v}%2 for a number of at most two bytes`)
+    }
+    let width = null
+    if (p.peek()?.k === 'num') {
+      const v = p.next().n
+      const most = sig.v === '%' ? 8 : 0xffffffff
+      if (!Number.isInteger(v) || v < 1 || v > most) {
+        throw new Error(`BASIC: INPUT ${n.v}${sig.v}${v}: the width must be a whole number of bytes from 1 to ${most}`)
+      }
+      width = v
+    }
+    items.push({ name: n.v, bytes: sig.v === '$', width: width ?? (sig.v === '%' ? 8 : null) })
+  } while (p.eat(','))
+  return { t: 'input', items }
+}
+
+/** `OUTPUT n = THIS [WITH f = v, …]` or `OUTPUT n = PAY amount TO key`. */
+function outputStmt(p) {
+  const n = p.next().n
+  if (!Number.isInteger(n) || n < 0) throw new Error(`BASIC: OUTPUT ${n}: an output's number is a whole number from 0`)
+  p.expect('=')
+  const k = p.next()
+  const w = k?.k === 'name' ? k.v.toUpperCase() : undefined
+  if (w === 'THIS') {
+    const withs = []
+    if (p.peek()?.k === 'name' && p.peek().v.toUpperCase() === 'WITH') {
+      p.next()
+      do {
+        const f = p.next()
+        if (!f || f.k !== 'name') throw new Error('BASIC: THIS WITH wants a field: THIS WITH holder = key')
+        if (withs.some(x => x.name === f.v)) throw new Error(`BASIC: THIS WITH sets ${f.v} twice`)
+        p.expect('=')
+        withs.push({ name: f.v, e: p.expr() })
+      } while (p.eat(','))
+    }
+    return { t: 'output', n, kind: 'this', withs }
+  }
+  if (w === 'PAY') {
+    const amount = p.expr()
+    p.expect('TO')
+    return { t: 'output', n, kind: 'pay', amount, key: p.expr() }
+  }
+  throw new Error(`BASIC: OUTPUT ${n} = THIS [WITH field = value, …], or OUTPUT ${n} = PAY amount TO key`)
+}
+
+/** The names an expression reads. */
+function namesIn(e, into = new Set()) {
+  if (!e) return into
+  if (e.t === 'var') into.add(e.v)
+  else if (e.t === 'bin') { namesIn(e.l, into); namesIn(e.r, into) }
+  else if (e.t === 'neg') namesIn(e.e, into)
+  else if (e.t === 'call') e.a.forEach(x => namesIn(x, into))
+  return into
+}
+
+/**
+ * The covenant's words written out as the 1.0 statements they stand for. Returns the statements and what the frame
+ * must supply: the signature, the lock time and sequence (a thread's tick index), TXID.
+ */
+function lowerCovenant(body, layout, target = 'mainnet') {
+  const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v }), B = (d) => ({ t: 'bytes', d })
+  const C = (f, ...a) => ({ t: 'call', f, a })
+  const bin = (o, l, r) => ({ t: 'bin', op: o, l, r })
+  const verify = (e) => ({ t: 'verify', e })
+  const need = { sig: false, lock: false, seq: false, tick: false, txid: false }
+  const thread = target === 'thread'
+  const fields = new Map(layout.map(f => [f.name, f]))
+
+  // a $ field the program assigns is checked for its width wherever an output carries it
+  const assigned = new Set()
+  const scan = (ss) => ss.forEach(s => {
+    if (s.t === 'let') assigned.add(s.name)
+    else if (s.t === 'split') { assigned.add(s.left); assigned.add(s.right) }
+    else if (s.t === 'for') scan(s.body)
+    else if (s.t === 'if') { scan(s.then); scan(s.else) }
+  })
+  scan(body)
+  for (const n of ['PRE', 'SUF', 'TXID']) {
+    if (assigned.has(n)) throw new Error(`BASIC: ${n} is the covenant's own, and cannot be assigned`)
+  }
+
+  const exprs = (s) => s.t === 'let' ? [s.e] : s.t === 'verify' ? [s.e] : s.t === 'split' ? [s.of, s.at]
+    : s.t === 'if' ? [s.cond] : s.t === 'for' ? [s.from, s.to, s.step]
+    : s.t === 'output' ? (s.kind === 'pay' ? [s.amount, s.key] : s.withs.map(x => x.e))
+    : s.t === 'signed' ? [s.key] : s.t === 'notbefore' ? [s.e] : []
+
+  const thisScript = (withs, out) => {
+    for (const x of withs) {
+      if (!fields.has(x.name)) throw new Error(`BASIC: THIS WITH ${x.name}: ${x.name} is not one of the DIM fields`)
+    }
+    let e = V('PRE')
+    layout.forEach((f, i) => {
+      if (i > 0) e = C('CAT', e, B([f.width]))
+      const x = withs.find(y => y.name === f.name)
+      const v = x ? x.e : V(f.name)
+      if (f.bytes && (x || assigned.has(f.name))) out.push(verify(bin('=', C('SIZE', v), N(f.width))))
+      e = C('CAT', e, f.bytes ? v : C('NUM2BIN', v, N(f.width)))
+    })
+    return C('CAT', e, V('SUF'))
+  }
+
+  /** `count`: the outputs stated so far on this path, or null after an IF whose arms stated different numbers. */
+  function walk(ss, count, inFor) {
+    const out = []
+    for (const s of ss) {
+      for (const e of exprs(s)) if (namesIn(e).has('TXID')) need.txid = true
+      if (s.t === 'input') throw new Error('BASIC: every INPUT comes before the first statement that runs')
+      if (s.t === 'output') {
+        if (inFor) throw new Error(`BASIC: OUTPUT ${s.n} inside a FOR would state the same output on every trip`)
+        if (count === null) {
+          throw new Error(`BASIC: OUTPUT ${s.n} follows an IF whose arms state different numbers of outputs, so its ` +
+            'place is not known: state it inside each arm')
+        }
+        if (s.n !== count) throw new Error(`BASIC: OUTPUT ${s.n} on a path that has stated ${count}: outputs are numbered 0, 1, 2 … in order`)
+        // PAY: the value, then the pay-to-key-hash lock with its length; on a thread, the lock's declaration first
+        const payHead = thread ? [0x1e, ...SV1_DECLARATION, 0x76, 0xa9, 0x14] : [0x19, 0x76, 0xa9, 0x14]
+        const bytes = s.kind === 'this'
+          ? C('CAT', V('_v8'), thisScript(s.withs, out))
+          : C('CAT', C('CAT', C('CAT', C('NUM2BIN', s.amount, N(8)), B(payHead)), C('HASH160', s.key)), B([0x88, 0xac]))
+        out.push({ t: 'let', name: '_outs', e: C('CAT', V('_outs'), bytes) })
+        count++
+        continue
+      }
+      if (s.t === 'signed') { need.sig = true; out.push(verify(C('CHECKSIG', V('_sig'), s.key))); continue }
+      if (s.t === 'notbefore' && thread) {
+        need.tick = true
+        out.push(verify(bin('>=', V('_tick'), s.e)))
+        continue
+      }
+      if (s.t === 'notbefore') {
+        need.lock = need.seq = true
+        out.push(verify(bin('>=', V('_lock'), s.e)))
+        out.push(verify(bin('OR', bin('>=', s.e, N(500000000)), bin('<', V('_lock'), N(500000000)))))
+        out.push(verify(C('NOT', C('SAMEBYTES', V('_seq'), B([0xff, 0xff, 0xff, 0xff])))))
+        continue
+      }
+      if (s.t === 'if') {
+        const a = walk(s.then, count, inFor), b = walk(s.else, count, inFor)
+        out.push({ ...s, then: a.out, else: b.out })
+        count = a.count === b.count ? a.count : null
+        continue
+      }
+      if (s.t === 'for') { out.push({ ...s, body: walk(s.body, count, true).out }); continue }
+      out.push(s)
+    }
+    return { out, count }
+  }
+  return { body: walk(body, 0, false).out, need }
+}
+
+/** The peel: the script code, split into PRE, each field (a % field as a number) and SUF. */
+function peelInto(a, layout, fieldOffset) {
+  a.num(fieldOffset)
+  a.o(OP.OP_SPLIT, 2, ['PRE', '_rest'])
+  layout.forEach((f, i) => {
+    if (i > 0) { a.o(OP.OP_1, 0, ['_1']); a.o(OP.OP_SPLIT, 2, ['_pfx', '_rest']); a.raw(op(OP.OP_NIP), 0, []); a.st.splice(a.st.length - 2, 1) }
+    a.num(f.width)
+    a.o(OP.OP_SPLIT, 2, [f.name, '_rest'])
+    if (!f.bytes) {
+      a.raw(op(OP.OP_SWAP), 0, []); [a.st[a.st.length - 1], a.st[a.st.length - 2]] = [a.st[a.st.length - 2], a.st[a.st.length - 1]]
+      a.o(OP.OP_BIN2NUM, 1, [f.name])
+      a.raw(op(OP.OP_SWAP), 0, []); [a.st[a.st.length - 1], a.st[a.st.length - 2]] = [a.st[a.st.length - 2], a.st[a.st.length - 1]]
+    }
+  })
+  a.rename('SUF')
+}
+
+function covenantOps(prog, env, fieldOffset, target = 'mainnet') {
+  const layout = [], inputs = [], body = []
+  let running = false
+  for (const s of prog) {
+    if (s.t === 'dim' || s.t === 'input') {
+      if (running) throw new Error(`BASIC: every ${s.t === 'dim' ? 'DIM' : 'INPUT'} comes before the first statement that runs`)
+      if (s.t === 'dim') layout.push(...s.fields); else inputs.push(...s.items)
+      continue
+    }
+    running = true
+    body.push(s)
+  }
+  if (!layout.length) throw new Error('BASIC: a covenant needs at least one DIM: its state')
+  const taken = new Set(['PRE', 'SUF', 'TXID'])
+  for (const x of [...layout, ...inputs]) {
+    if (taken.has(x.name)) throw new Error(`BASIC: ${x.name} is ${['PRE', 'SUF', 'TXID'].includes(x.name) ? 'the covenant\'s own' : 'named twice'}`)
+    taken.add(x.name)
+  }
+  const low = lowerCovenant(body, layout, target)
+
+  const names = [...(low.need.sig ? ['_sig'] : []), ...inputs.map(i => i.name), '_spender', '_pre']
+  const a = new Asm(names)
+  for (const c of stateChunks(layout, env.state ?? {})) a.raw(c, 0, ['_field'])
+  while (a.st[a.st.length - 1] === '_field' && a.st[a.st.length - 2] === '_field') a.o(OP.OP_2DROP, 2, [])
+  if (a.st[a.st.length - 1] === '_field') a.o(OP.OP_DROP, 1, [])
+  a.ops.push(...pushTxVerifyOps(target === 'thread' ? THREAD_SCOPE : COVENANT_SCOPE))
+  const read = (name) => { a.pick('_pre', name); a.ops.push(...PREIMAGE[name]()) }
+  read('_ho'); read('_v8')
+  if (low.need.lock) read('_lock')
+  if (low.need.seq) read('_seq')
+  if (low.need.tick) read('_tick')
+  if (low.need.txid) read('TXID')
+  if (a.depth('_pre') !== 0) a.roll('_pre')
+  a.ops.push(...PREIMAGE.scriptCode()); a.rename('scriptCode')
+  peelInto(a, layout, fieldOffset)
+
+  const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v })
+  const C = (f, ...x) => ({ t: 'call', f, a: x })
+  const pre = []
+  for (const i of inputs) {
+    if (i.bytes) { if (i.width !== null) pre.push({ t: 'verify', e: { t: 'bin', op: '=', l: C('SIZE', V(i.name)), r: N(i.width) } }); continue }
+    pre.push({ t: 'verify', e: { t: 'bin', op: '<=', l: C('SIZE', V(i.name)), r: N(i.width) } })
+    pre.push({ t: 'let', name: i.name, e: C('BIN2NUM', V(i.name)) })
+  }
+  a.num(0, '_outs')
+  const bind = { t: 'let', name: '_ok', e: C('SAMEBYTES', C('HASH256', C('CAT', V('_outs'), V('_spender'))), V('_ho')) }
+  // the program in fewer bytes; the frame before it as 1.1 beta writes it, so it reads back as a covenant
+  const programFrom = a.ops.length
+  const r = emitProgram([...pre, ...low.body, bind], a, env.consts ?? {}, env.maxOps ?? 500_000)
+  a.armReturnFinal(['_ok'])
+  a.ops.splice(programFrom, a.ops.length - programFrom, ...smaller(a.ops.slice(programFrom)))
+  const head = target === 'thread' ? DECLARATION_CHUNKS : []
+  return { ops: [...head, ...a.ops], layout, inputs, signed: low.need.sig, assigned: r.assigned, unrolled: r.unrolled, target }
+}
+
+/**
+ * Compile a covenant: its DIM fields, its INPUTs, its program and the frame around them.
+ * env: { state: { field: value } for this instance, consts?, maxOps? }
+ * → { ops, script (bytes), layout, inputs, signed, assigned, unrolled, target }. The first field's data starts one
+ * byte into the script, after the varint BIP143 puts in front of the script code, and on a thread after the lock's
+ * declaration too, so the script is built once to learn its length and then again.
+ */
+export function compileCovenant(src, env = {}) {
+  const { prog, target } = parseSource(src, true)
+  const head = target === 'thread' ? SV1_DECLARATION.length : 0
+  const probe = toBytes(covenantOps(prog, env, head + 1, target).ops).length
+  const c = covenantOps(prog, env, scriptCodeVarIntSize(probe) + head + 1, target)
+  const script = toBytes(c.ops)
+  if (script.length !== probe) throw new Error('BASIC: the covenant changed length between its two builds')
+  return { ...c, script }
+}
+
+/**
+ * A spend's unlocking script for a covenant from compileCovenant, bottom first: the signature (when it says SIGNED
+ * BY), each INPUT (one not given: zero bytes of its width, or 0; a number given as bytes is pushed as they are),
+ * the spender's outputs, the preimage.
+ */
+export function covenantUnlock(cov, { sig = [], inputs = {}, spenderOutputs = [], preimage }) {
+  if (!preimage) throw new Error('covenantUnlock: the preimage is what the frame checks; it is required')
+  const out = []
+  if (cov.signed) out.push(pushData(sig))
+  for (const i of cov.inputs) {
+    let v = inputs[i.name]
+    if (v === undefined) v = i.bytes ? new Array(i.width ?? 0).fill(0) : 0
+    out.push(pushData(i.bytes || Array.isArray(v) ? v : snum(v)))
+  }
+  out.push(pushData(spenderOutputs), pushData(preimage))
+  return out
+}
+
+/** For the reader (unbasic-sv-1.3-beta.mjs): the frame's runs as this compiler writes them, and its parser. */
+export const FRAME = Object.freeze({ pushTxVerifyOps, PREIMAGE })
+export const parseBasic = (src, cov = false) => parseProgram(src, cov)

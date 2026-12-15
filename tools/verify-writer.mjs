@@ -51,6 +51,9 @@
 //             back with PHP's verdicts. A tick signed by another key, with BSV's type byte 0x41, or over SHA-256 of the
 //             preimage alone, is refused here and never sent, the service refusing the first in the same words; a judge
 //             with no ecdsaVerify gives no verdict. Two ticks put past the judge are refused by position
+//   basicSv   a covenant BASIC 1.3 beta compiles for a thread (VERSION SV 1, basic/basic-sv-1.3-beta.mjs): transferred
+//             by its holder; made ready before its NOT BEFORE tick index, refused here and never sent; then at it, by
+//             the new holder. Both land, and read back with PHP's verdicts
 //   pins      SERVICE_LIMITS and the reader's words held to server/append.php's source
 //   layers    the cross-thread attack against copies with each of its two guards taken out: either one alone holds
 //   mutants   the writer, the reader, the client and tick() altered in copies: each copy must fail a scenario above
@@ -70,6 +73,7 @@ import { createServer, connect } from 'node:net'
 import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { compileCovenant } from '../basic/basic-jf.mjs'
+import * as basicSv from '../basic/basic-sv-1.3-beta.mjs'
 import { sha256, sha256d } from './sha256.mjs'
 import { ripemd160 } from './ripemd160.mjs'
 import { tick, create, authorisedHashes, OTHER_VERSION } from './thread.mjs'
@@ -896,6 +900,53 @@ const SCENARIOS = {
     const blindKinds = blindRep.problems.map(p => `${p.position} ${p.kind}`).join(', ')
     c.ok(blindKinds === '1 no verdict, 2 no verdict, 3 no verdict, 4 refused',
          `read with no ecdsaVerify: no verdict where a signature is checked, never a refusal (${blindKinds})`)
+  },
+
+  async basicSv(M, c) {
+    // the BASIC 1.3 beta test covenant, compiled for a thread: transferred by its holder, then made ready at its tick
+    const SRC_SV = `VERSION SV 1
+DIM phase%1, holder$33, owner$33, fee%4, reward%4, born$32, ready%5
+INPUT spend%1, newHolder$33
+birth = born
+IF SAMEBYTES(born, NUM2BIN(0, 32)) THEN birth = TXID
+IF spend = 1 THEN
+  OUTPUT 0 = THIS WITH born = birth
+  OUTPUT 1 = THIS WITH holder = newHolder, born = NUM2BIN(0, 32)
+  OUTPUT 2 = PAY fee TO owner
+  OUTPUT 3 = PAY reward TO holder
+ELSE
+  SIGNED BY holder
+  IF spend = 2 THEN
+    OUTPUT 0 = THIS WITH holder = newHolder, born = birth
+  ELSE
+    NOT BEFORE ready
+    OUTPUT 0 = THIS WITH phase = 2, born = birth
+  END IF
+END IF
+`
+    const NEW_HOLDER = secpKey(), OWNER_SV = secpKey()
+    const lockOf = state => Uint8Array.from(basicSv.compileCovenant(SRC_SV, { state }).script)
+    const s0 = { phase: 1, holder: [...SVK.publicKey], owner: [...OWNER_SV.publicKey], fee: 500, reward: 200, born: new Array(32).fill(0), ready: 3 }
+    const cov = basicSv.compileCovenant(SRC_SV, { state: s0 })
+    /** The covenant's unlocking script: the holder's signature, type byte 0x01, its INPUTs, and the preimage */
+    const unlockBy = (holder, inputs) => async pre => Uint8Array.from(basicSv.toBytes(basicSv.covenantUnlock(cov, {
+      sig: [...await holder.sign(Uint8Array.from(sha256(pre))), 0x01], inputs, spenderOutputs: [], preimage: [...pre] })))
+    const T = await thread('basic sv', OWNER, { script: lockOf(s0) })
+    const { w, t } = writerOf(M, T, { unlock: unlockBy(SVK, { spend: 2, newHolder: [...NEW_HOLDER.publicKey] }) })
+    const s1 = { ...s0, holder: [...NEW_HOLDER.publicKey], born: [...T.id] }
+    const r1 = await w.write({ outputs: [{ value: 0n, locking: lockOf(s1) }] })
+    c.ok(r1.status === 201, `a covenant BASIC 1.3 beta compiles for a thread, VERSION SV 1: its holder transfers it, and the tick lands (${r1.status})`)
+    const s2 = { ...s1, phase: 2 }, ready = { unlock: unlockBy(NEW_HOLDER, { spend: 3 }) }
+    const sent = t.appends()
+    const e = await thrown(() => w.write({ outputs: [{ value: 0n, locking: lockOf(s2) }] }, ready))
+    c.ok(e instanceof M.TickRefused && t.appends() === sent, `made ready at tick index 2, before its NOT BEFORE 3: refused here, and not sent (${e?.reason})`)
+    const r2 = await w.write({ outputs: [{ value: 0n, locking: lockOf(s2) }], sequence: 3 }, ready)
+    c.ok(r2.status === 201, `at tick index 3, by its new holder: it lands (${r2.status})`)
+    const rep = await M.readThread(SERVICE, T.id)
+    c.ok(rep.count === 2 && rep.complete && rep.ticks.every(x => x.link === true && x.verdict?.accepted === true) && rep.tip.index === 3,
+         'read back: two ticks, each linked and accepted, the tip at tick index 3')
+    const { judged, differ } = phpAgrees(rep)
+    c.ok(judged === 2 && differ.length === 0, `each verdict is CovenantThread::judge's (${judged - differ.length}/${judged})`)
   },
 }
 
