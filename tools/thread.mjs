@@ -20,12 +20,13 @@
 //       first what CovenantEntry::decode refuses before PHP's judge ever sees an entry: an input with no unlocking script,
 //       an output with no locking script, a tick reference that is not 32 bytes. Each is CovenantEntryError, thrown, as
 //       decode throws it: no verdict. Then rules 1 and 2 of spec §3.3:
-//         1  the lock's declaration names the interpreter (declaredVersion, tools/dispatch.mjs); JF revision 3 is the one
-//            that judges. The entry's nVersion must be that version, or the tick is refused with OTHER_VERSION, its
-//            script never run
+//         1  the lock's declaration names the interpreter (declaredVersion, tools/dispatch.mjs); JF revision 3 and SV
+//            revision 1 are the ones that judge. The entry's nVersion must be that version, or the tick is refused with
+//            OTHER_VERSION, its script never run
 //         2  the preimage is built HERE, from the entry and the output it spends (tools/preimage.mjs), never taken from
 //            the caller: OP_PUSH_TX is secure only because the verifier recomputes it
-//       and that interpreter's verifyTick (tools/interpreter-jf.mjs) judges the rest, rules 3 to 5, 7 and 8.
+//       and that interpreter's verifyTick judges the rest: tools/interpreter-jf.mjs JF 3's rules 3 to 5, 7 and 8, and
+//       tools/interpreter-sv.mjs SV 1's table, from what its signatures sign to its 5,000 steps.
 //   appendSighash(entryBytes) → SHA-256 of the entry bytes: what a secp256k1 append key signs. An Ed25519 append key
 //       signs the entry bytes themselves (server/append.php).
 // Bytes are Uint8Array or arrays of numbers on the way in, Uint8Array on the way out; a value is a u64, a bigint or a
@@ -42,6 +43,7 @@
 //     VersionError  the lock declares no version, or nothing here judges ticks for the version it declares (PHP's
 //                   VersionError, the same words)
 //     JfHostError   a crypto function the script needs was not supplied, or failed: a host fault is never a verdict
+//     SvCryptoError the same, for a tick of the SV set (tools/interpreter-sv.mjs)
 //   so no tick is refused in a page and accepted by the host, or the other way round, because one of them lacks a library.
 //     CovenantEntryError  bytes that are not a covenant entry (above): the service answers 400 for them, and judges nothing
 //   A PreimageError or a RangeError is the caller's mistake: no such input, or a value that is not a u64.
@@ -58,9 +60,10 @@ import { preimage, PreimageError } from './preimage.mjs'
 import { serializeEntry } from './entry.mjs'
 import { sha256, sha256d } from './sha256.mjs'
 import { JfHostError } from './interpreter-jf.mjs'
+import { SvCryptoError } from './interpreter-sv.mjs'
 import { jfCrypto } from './jf-crypto.mjs'
 
-export { VersionError, JfHostError, PreimageError, jfCrypto }
+export { VersionError, JfHostError, SvCryptoError, PreimageError, jfCrypto }
 
 /** A genesis or a tick that cannot be built: CovenantThread's ThreadError. */
 export class ThreadError extends Error {}
@@ -201,7 +204,7 @@ export function declaredVersion(lock) {
  * @param {object} [crypto]                    { sha256, sha1, ripemd160, ed25519Verify, ecdsaVerify }; tools/jf-crypto.mjs
  * @returns {Promise<{accepted: boolean, stack?: bigint[], error?: string, errorBytes?: Uint8Array}>}
  *   verifyTick's verdict, or OTHER_VERSION's refusal: a refusal's errorBytes are the bytes the PHP judge's error carries.
- * @throws {CovenantEntryError|VersionError|JfHostError} no verdict.  @throws {PreimageError|RangeError} the caller's mistake.
+ * @throws {CovenantEntryError|VersionError|JfHostError|SvCryptoError} no verdict.  @throws {PreimageError|RangeError} the caller's mistake.
  */
 export async function judge(entry, inputIndex, prevLocking, prevValue, crypto = jfCrypto) {
   isCovenantEntry(entry)

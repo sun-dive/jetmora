@@ -9,6 +9,8 @@
 //   php tools/judge-run.php judge       [{entry, input, lock, value}, ...], entry as its canonical bytes
 //                                       → CovenantThread::judge: [{accepted, stack} | {accepted: false, error}
 //                                         | {noVerdict: class, message} | {thrown: class, message}, ...]
+//   php tools/judge-run.php sv-tick     [{unlocking, lock, preimage}, ...], preimage hex or null
+//                                       → InterpreterSV::verifyTick: [{accepted, stack?, error?} | {thrown: class, message}, ...]
 //   php tools/judge-run.php ecdsa       [{sig, pub, digest, trailing}, ...] → Secp256k1::verifyDigest: [bool, ...]
 //   php tools/judge-run.php ecdsa-sign  [{key, digest}, ...] → Secp256k1::sign and publicKey: [{sig, pub33, pub65}, ...]
 //   php tools/judge-run.php counter     → the hex of server/verify-wired.php's counter covenant, assembled from its source
@@ -16,6 +18,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../server/wallet/jetmora/thread.php';
 require_once __DIR__ . '/../server/interpreter-jf.php';
+require_once __DIR__ . '/../server/interpreter-sv.php';
 require_once __DIR__ . '/../server/secp256k1.php';
 require_once __DIR__ . '/../server/jf-asm.php';
 
@@ -54,6 +57,14 @@ foreach ($in as $c) {
         $out[] = $thrown($x);
       }
       break;
+    case 'sv-tick':
+      try {
+        $out[] = InterpreterSV::verifyTick(hex2bin($c['unlocking']), hex2bin($c['lock']),
+                                           $c['preimage'] === null ? null : hex2bin($c['preimage']));
+      } catch (Throwable $x) {
+        $out[] = $thrown($x);
+      }
+      break;
     case 'ecdsa':
       $out[] = Secp256k1::verifyDigest(hex2bin($c['sig']), hex2bin($c['pub']), hex2bin($c['digest']), (bool)($c['trailing'] ?? false));
       break;
@@ -63,7 +74,7 @@ foreach ($in as $c) {
                 'pub33' => bin2hex(Secp256k1::publicKey($key)), 'pub65' => bin2hex(Secp256k1::publicKey($key, false))];
       break;
     default:
-      fwrite(STDERR, "mode: preimage, judge, ecdsa, ecdsa-sign or counter\n"); exit(1);
+      fwrite(STDERR, "mode: preimage, judge, sv-tick, ecdsa, ecdsa-sign or counter\n"); exit(1);
   }
 }
 echo json_encode($out);

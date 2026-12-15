@@ -11,12 +11,13 @@
 // dispatches anywhere.
 //
 // ⚠ What JavaScript carries is not what PHP carries, and the registry says so. JF revision 3 judges ticks here, by
-//   tools/interpreter-jf.mjs's verifyTick. SV and BT are registered under the names PHP registers them by, without a
-//   judge, so judging under either answers "InterpreterSV does not judge ticks": no verdict, as on a host without the
-//   set. PHP judges SV revision 1 (server/interpreter-sv.php); tools/interpreter.mjs is Bitcoin 0.1.3's and judges no
-//   tick; BT has a judge in neither. A host whose PHP does not ship a set answers "this host does not ship
-//   interpreter-sv.php"; either way it is no verdict, never a refusal.
+//   tools/interpreter-jf.mjs's verifyTick, and SV revision 1 by tools/interpreter-sv.mjs's. BT is registered under the
+//   name PHP registers it by, without a judge, so judging under it answers "InterpreterBT does not judge ticks": no
+//   verdict, as on a host without the set. tools/interpreter.mjs is Bitcoin 0.1.3's and judges no tick; BT has a judge
+//   in neither language. A host whose PHP does not ship a set answers "this host does not ship interpreter-sv.php";
+//   either way it is no verdict, never a refusal.
 import { verifyTick } from './interpreter-jf.mjs'
+import { verifyTick as verifySvTick } from './interpreter-sv.mjs'
 
 /** This host has no interpreter that judges ticks for the nVersion asked for: no verdict, never a refusal. */
 export class VersionError extends Error {}
@@ -84,6 +85,6 @@ export function interpreterFor(nVersion) {
 }
 
 // ── what this installation carries, in dispatch.php's order ─────────────────────────────────────────────────────────
-registerSet('SV', { name: 'InterpreterSV' }, [1])
+registerSet('SV', { name: 'InterpreterSV', verifyTick: verifySvTick }, [1])
 registerSet('BT', { name: 'InterpreterBT' }, [1])
 registerSet('JF', { name: 'InterpreterJF', verifyTick }, [3])   // revisions 1 and 2 never reached a thread and are not served
