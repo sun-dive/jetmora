@@ -32,8 +32,8 @@
 // differences. A signature signs the tick's preimage (spec §3: the BIP143 layout, sighash type 0x01 and no FORKID),
 // over the script code a spend's would cover, the lock's declaration included. And a tick, which carries no fee, takes
 // at most 5,000 steps: each opcode run is one, and one more for every whole 64 bytes it reads or writes. A push or a
-// copy writes; a move or a drop (MOVES) reads and writes nothing; a signature check reads its preimage; an opcode in a
-// branch not taken does not run.
+// copy writes (OP_PICK's depth takes no step for its bytes); a move or a drop (MOVES) reads and writes nothing; a
+// signature check reads its preimage; an opcode in a branch not taken does not run.
 declare(strict_types=1);
 require_once __DIR__ . '/ops-sv.php';
 require_once __DIR__ . '/number-sv.php';
@@ -64,8 +64,8 @@ final class InterpreterSV
   /** the opcode running: a move or a drop takes no step for the bytes it moves */
   private int $current = -1;
 
-  /** BSV's largest stack element since Genesis; `OP_NUM2BIN` refuses a size past it */
-  private const MAX_ELEMENT = 0xffffffff;
+  /** the largest size `OP_NUM2BIN` takes: the node's INT32_MAX (interpreter.cpp) */
+  private const MAX_ELEMENT = 0x7fffffff;
   /** the longest number an opcode takes, by relay policy (the node's DEFAULT_SCRIPT_NUM_LENGTH_POLICY); a block
    *  may hold 32,000,000 bytes (MAX_SCRIPT_NUM_LENGTH_AFTER_CHRONICLE) */
   private const MAX_NUM_BYTES = 10_000;
@@ -119,6 +119,26 @@ final class InterpreterSV
     $b = $this->pop();
     if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('a number longer than 10,000 bytes (relay policy)');
     return SvNumber::fromBytes($b);
+  }
+  /**
+   * A number the node reads into 64 bits, as it reads OP_SUBSTR's, OP_LEFT's and OP_RIGHT's (int_serialization.h): at
+   * most 9 bytes, the ninth only a sign, within 64 bits. Then taken to 32 bits as the node takes it, a value past them
+   * standing at their limit, out of range of any item.
+   */
+  private function popInt32(string $op): int
+  {
+    $b = $this->pop();
+    $n = strlen($b);
+    if ($n > self::MAX_NUM_BYTES) throw new SvScriptError('a number longer than 10,000 bytes (relay policy)');
+    $wide = "$op: a number that does not fit in 64 bits";
+    if ($n > 9 || ($n === 9 && (ord($b[8]) & 0x7f))) throw new SvScriptError($wide);
+    // nine bytes: a magnitude of 2^63 or more fits only as -2^63
+    if ($n === 9 && (ord($b[7]) & 0x80) && !(ord($b[8]) === 0x80 && ord($b[7]) === 0x80 && strspn($b, "\x00", 0, 7) === 7))
+      throw new SvScriptError($wide);
+    $v = SvNumber::fromBytes($b);
+    if (SvNumber::cmp($v, SvNumber::fromInt(0x7fffffff)) > 0) return 0x7fffffff;
+    if (SvNumber::cmp($v, SvNumber::fromInt(-0x80000000)) < 0) return -0x80000000;
+    return SvNumber::toInt($v);
   }
   private function pushInt(array $v): void { $this->push(SvNumber::toBytes($v)); }
   /** The result of ADD, SUB, MUL, 1ADD, 1SUB or 2MUL: as the node, no longer than the longest number. */
@@ -412,8 +432,9 @@ final class InterpreterSV
       case 0x8e: $this->pushInt(SvNumber::divTrunc($this->popInt(), SvNumber::fromInt(2))); return; // OP_2DIV
       case 0x8f: $this->pushInt(SvNumber::neg($this->popInt())); return;                            // OP_NEGATE
       case 0x90: $this->pushInt(SvNumber::abs($this->popInt())); return;                            // OP_ABS
-      case 0x91: $this->push(self::toBool($this->pop()) ? '' : "\x01"); return;   // OP_NOT
-      case 0x92: $this->push(self::toBool($this->pop()) ? "\x01" : ''); return;   // OP_0NOTEQUAL
+      // these read a number, held to 10,000 bytes, where OP_VERIFY and OP_IF only test an item
+      case 0x91: $this->push(SvNumber::sign($this->popInt()) === 0 ? "\x01" : ''); return;   // OP_NOT
+      case 0x92: $this->push(SvNumber::sign($this->popInt()) !== 0 ? "\x01" : ''); return;   // OP_0NOTEQUAL
 
       case 0x93: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(SvNumber::add($a, $b)); return; }
       case 0x94: { $b = $this->popInt(); $a = $this->popInt(); $this->pushResult(SvNumber::sub($a, $b)); return; }
@@ -429,10 +450,10 @@ final class InterpreterSV
         $this->pushInt(SvNumber::modTrunc($a, $b)); return;
       }
 
-      case 0x9a: { $b = $this->pop(); $a = $this->pop();                      // OP_BOOLAND
-        $this->push((self::toBool($a) && self::toBool($b)) ? "\x01" : ''); return; }
-      case 0x9b: { $b = $this->pop(); $a = $this->pop();                      // OP_BOOLOR
-        $this->push((self::toBool($a) || self::toBool($b)) ? "\x01" : ''); return; }
+      case 0x9a: { $b = $this->popInt(); $a = $this->popInt();                // OP_BOOLAND
+        $this->push((SvNumber::sign($a) !== 0 && SvNumber::sign($b) !== 0) ? "\x01" : ''); return; }
+      case 0x9b: { $b = $this->popInt(); $a = $this->popInt();                // OP_BOOLOR
+        $this->push((SvNumber::sign($a) !== 0 || SvNumber::sign($b) !== 0) ? "\x01" : ''); return; }
 
       case 0x9c: case 0x9d: {                                                 // NUMEQUAL / VERIFY
         $b = $this->popInt(); $a = $this->popInt();
@@ -517,22 +538,23 @@ final class InterpreterSV
       // ── Chronicle ─────────────────────────────────────────────────────────────────────────────────
       case 0x62: $this->push($this->versionBytes()); return;                // OP_VER
       case 0xb3: {                                                            // OP_SUBSTR (x begin length -- part)
-        $len = $this->popInt(); $begin = $this->popInt(); $x = $this->pop();
-        $size = SvNumber::fromInt(strlen($x));
-        if (SvNumber::sign($begin) < 0 || SvNumber::cmp($begin, $size) >= 0 || SvNumber::sign($len) < 0
-            || SvNumber::cmp($len, SvNumber::sub($size, $begin)) > 0) throw new SvScriptError('OP_SUBSTR: out of range');
-        $this->push(substr($x, SvNumber::toInt($begin), SvNumber::toInt($len))); return;
+        $len = $this->popInt32('OP_SUBSTR'); $begin = $this->popInt32('OP_SUBSTR'); $x = $this->pop();
+        $size = strlen($x);
+        if ($begin < 0 || $begin >= $size || $len < 0 || $len > $size - $begin) throw new SvScriptError('OP_SUBSTR: out of range');
+        $this->push(substr($x, $begin, $len)); return;
       }
       case 0xb4: case 0xb5: {                                                 // OP_LEFT / OP_RIGHT (x n -- part)
-        $n = $this->popInt(); $x = $this->pop();
-        if (SvNumber::sign($n) < 0 || SvNumber::cmp($n, SvNumber::fromInt(strlen($x))) > 0) throw new SvScriptError(sv_op_name($op) . ': out of range');
-        $k = SvNumber::toInt($n);
+        $k = $this->popInt32(sv_op_name($op)); $x = $this->pop();
+        if ($k < 0 || $k > strlen($x)) throw new SvScriptError(sv_op_name($op) . ': out of range');
         $this->push($op === 0xb4 ? substr($x, 0, $k) : substr($x, strlen($x) - $k)); return;
       }
       case 0xb6: case 0xb7: {                                                 // OP_LSHIFTNUM / OP_RSHIFTNUM (x n -- out)
         // x times or divided by 2ⁿ; the division truncates toward zero, as OP_DIV and OP_2DIV do
         $n = $this->popInt(); $x = $this->popInt();
         if (SvNumber::sign($n) < 0) throw new SvScriptError(sv_op_name($op) . ': a negative shift');
+        // the node shifts right by at most INT_MAX bits, of any number, 0 too (big_int.cpp: BIG_INT past it)
+        if ($op === 0xb7 && SvNumber::cmp($n, SvNumber::fromInt(0x7fffffff)) > 0)
+          throw new SvScriptError('OP_RSHIFTNUM: a shift of 2^31 bits or more');
         if (SvNumber::sign($x) === 0) {
           // as the node, which first adds the shift's whole bytes to the number's size (none for 0): n / 8 > 10,000
           if ($op === 0xb6 && SvNumber::cmp($n, SvNumber::fromInt(8 * (self::MAX_NUM_BYTES + 1))) >= 0)
@@ -710,10 +732,14 @@ final class InterpreterSV
     return $n;
   }
 
-  /** PICK's and ROLL's depth: from 0 to below the depth of what is left, the whole number checked before it is used. */
+  /** PICK's and ROLL's depth: from 0 to below the depth of what is left, the whole number checked before it is used.
+   *  In a tick its bytes take no step (spec §3.3): a copy writes only what it copies, and a move reads nothing. */
   private function depthIndex(string $op): int
   {
-    $n = $this->popInt();
+    if (!$this->stack) throw new SvScriptError('stack underflow');
+    $b = array_pop($this->stack);
+    if (strlen($b) > self::MAX_NUM_BYTES) throw new SvScriptError('a number longer than 10,000 bytes (relay policy)');
+    $n = SvNumber::fromBytes($b);
     if (SvNumber::sign($n) < 0 || SvNumber::cmp($n, SvNumber::fromInt(count($this->stack))) >= 0)
       throw new SvScriptError("$op out of range");
     return SvNumber::toInt($n);

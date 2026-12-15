@@ -118,6 +118,34 @@ ok($refused(InterpreterSV::verifyTick(str_repeat(NOP, 500001), D . "\x51", null)
 ok($accepted(judged(D . "\x8b\x75\x51", bytes(push("\x01" . str_repeat("\x00", 9999))))), 'OP_1ADD on a 10,000-byte number: accepted');
 ok($refused(judged(D . "\x8b\x75\x51", bytes(push("\x01" . str_repeat("\x00", 10000)))), '10,000'), '...on a 10,001-byte number: refused');
 
+echo "\n── the node's numbers: read into 64 bits, the shifts' limits, and what reads a number ──\n";
+$data = push('abcdef');
+ok($accepted(judged(D . "\xb3" . push('b') . "\x87", bytes($data . num(1) . push("\x01" . str_repeat("\x00", 8))))),
+   'OP_SUBSTR reads 1 written in 9 bytes: accepted');
+ok($refused(judged(D . "\xb3\x75\x51", bytes($data . num(1) . push("\x01" . str_repeat("\x00", 9)))), '64 bits'),
+   '...but not in 10, which do not fit in 64 bits: refused, as the node reads it (int_serialization.h)');
+ok($refused(judged(D . "\xb4\x75\x51", bytes($data . push("\x01" . str_repeat("\x00", 7) . "\x81"))), '64 bits'),
+   'OP_LEFT of 9 bytes whose ninth is not only a sign: refused');
+ok($refused(judged(D . "\xb5\x75\x51", bytes($data . push(str_repeat("\x00", 8) . "\x01"))), '64 bits'),
+   'OP_RIGHT of 9 bytes worth 2^64: refused');
+ok($accepted(judged(D . "\xb4\x82\x00\x87", bytes($data . push(str_repeat("\x00", 8) . "\x80")))),
+   'OP_LEFT of 9 bytes of negative zero: 0, accepted');
+ok($refused(judged(D . "\xb5\x75\x51", bytes($data . num(1 << 40))), 'out of range'), 'OP_RIGHT of 2^40: past 32 bits, out of range');
+ok($refused(judged(D . "\xb7\x75\x51", bytes(num(5) . num(0x80000000))), '2^31'), 'OP_RSHIFTNUM by 2^31 bits: refused, as the node refuses it (big_int.cpp)');
+ok($refused(judged(D . "\xb7\x75\x51", bytes(num(0) . num(0x80000000))), '2^31'), '...of 0 as well');
+ok($accepted(judged(D . "\xb7\x00\x87", bytes(num(5) . num(0x7fffffff)))), '...by 2^31 - 1: 0, accepted');
+$long = push("\x01" . str_repeat("\x00", 10000));
+foreach ([0x91 => 'OP_NOT', 0x92 => 'OP_0NOTEQUAL', 0x9a => 'OP_BOOLAND', 0x9b => 'OP_BOOLOR'] as $op => $name)
+  ok($refused(judged(D . chr($op) . "\x75\x51", bytes(($op >= 0x9a ? "\x51" : '') . $long)), '10,000'),
+     "$name reads a number: of 10,001 bytes, refused");
+ok($accepted(judged(D . "\x9b", bytes("\x51" . push("\x01" . str_repeat("\x00", 9999))))), 'OP_BOOLOR of a 10,000-byte number: accepted');
+ok($accepted(judged(D . "\x69\x51", bytes($long))), 'OP_VERIFY tests an item and reads no number: 10,001 bytes are true');
+$t = hrtime(true);
+try { (new InterpreterSV())->run("\x01\x05\x05\x00\x00\x00\x80\x00\x80"); $why = 'no error'; }
+catch (SvScriptError $e) { $why = $e->getMessage(); }
+ok(str_contains($why, 'size limit') && hrtime(true) - $t < 1_000_000_000,
+   "OP_NUM2BIN of 2^31 bytes in a spend, which has no steps: refused before it builds them, the node's limit 2^31 - 1 ($why)");
+
 echo "\n── rule 7: at most 5,000 steps, both runs together ──\n";
 // each case's count is written out: the unlocking script's push of one byte is 1 step, OP_1 is 1, and so on
 ok(atLimit(fn($x) => judged(D . "\x51" . str_repeat(NOP, 4998 + $x), bytes("\x01\x01"))),
@@ -135,6 +163,10 @@ ok(atLimit(fn($x) => judged(D . push(str_repeat("\x01", 64)) . "\x6b\x6c\x75\x51
    'to the altstack and back is a move: 1 step each (1 + 2 + 1 + 1 + 1 + 1 + 4,993)');
 ok(atLimit(fn($x) => judged(D . push(str_repeat("\x01", 64)) . "\xa8\x75\x51" . str_repeat(NOP, 4993 + $x), bytes("\x01\x01"))),
    'a hash reads its bytes: OP_SHA256 of 64 is 2 steps (1 + 2 + 2 + 1 + 1 + 4,993)');
+ok(atLimit(fn($x) => judged(D . num(3) . num(4) . push(str_repeat("\x00", 64)) . "\x79\x6d\x75\x51" . str_repeat(NOP, 4991 + $x), bytes("\x01\x01"))),
+   'OP_PICK writes what it copies, and its depth, 64 bytes here, takes no step for them: 1 (1 + 1 + 1 + 2 + 1 + 1 + 1 + 1 + 4,991)');
+ok(atLimit(fn($x) => judged(D . num(3) . num(4) . push(str_repeat("\x00", 64)) . "\x7a\x6d\x51" . str_repeat(NOP, 4992 + $x), bytes("\x01\x01"))),
+   'OP_ROLL is a move, its depth too: 1 (1 + 1 + 1 + 2 + 1 + 1 + 1 + 4,992)');
 ok(atLimit(fn($x) => judged(D . str_repeat(NOP, 2499) . "\x51", bytes("\x51" . str_repeat(NOP, 2499 + $x)))),
    'the two runs count together: 2,500 in the unlocking script and 2,500 in the lock, each under the limit alone');
 ok($accepted(judged(D . "\x00\x63" . str_repeat(NOP, 6000) . "\x68\x51", bytes("\x01\x01"))),
