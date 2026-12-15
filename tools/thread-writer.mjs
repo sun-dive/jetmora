@@ -59,9 +59,12 @@
 //   new ThreadWriter({ service, genesis, key, unlock, ledger, crypto = jfCrypto })
 //       service  a ThreadService;  genesis  the thread's id (32 bytes or hex)
 //       key      the append key: { publicKey, sign(bytes) → signature }, async allowed. Ed25519 (32-byte key) signs the
-//                entry bytes; a secp256k1 key signs appendSighash(bytes) (tools/thread.mjs), as server/append.php checks
-//       unlock   (preimage, tip) → the unlocking script: basicUnlock(key) for a BASIC covenant. A number unlock.size,
-//                the unlocking script's length, lets the size limit be checked before anything is signed
+//                entry bytes; a secp256k1 key (33 or 65 bytes) gives a DER signature over SHA-256 of what it is given,
+//                so over the entry bytes it signs appendSighash(bytes) (tools/thread.mjs), as server/append.php checks.
+//                ⚠ WebCrypto has no secp256k1: a page's secp256k1 key is its wallet's, readable in the page's memory
+//       unlock   (preimage, tip) → the unlocking script: basicUnlock(key) for a BASIC covenant, svUnlock(key) for an SV
+//                lock that checks one signature. A number unlock.size, the unlocking script's length, lets the size
+//                limit be checked before anything is signed
 //       ledger   the tick ledger: by default indexedDbLedger() where IndexedDB exists, so a page that names none keeps
 //                its records across a reload; memory otherwise, one ledger for every writer in the process
 //       crypto   what the judge runs the script with (tools/jf-crypto.mjs)
@@ -81,8 +84,8 @@
 //   pending() → { hash, bytes, step, index } | null   the successor recorded for the tip, without sending it
 // write() and resend() run one at a time per writer. They THROW when nothing was sent:
 //     TickRefused (reason, reasonBytes)   the script refuses the tick, so it is not sent
-//     NoVerdict                           the judge cannot judge it here, or the lock it spends declares no version,
-//                                         so it is not sent
+//     NoVerdict                           the judge cannot judge it here (VersionError, JfHostError, SvCryptoError),
+//                                         or the lock it spends declares no version, so it is not sent
 //     ServiceLimit (limit)                the service could not store it: 'entryBytes' or 'signatures'
 //     TipAlreadyAdvanced (record)         another successor of this output is recorded
 //     TipRolledBack (mine, tip)           from open(): this writer's newest confirmed tick is not in the thread
@@ -108,11 +111,16 @@
 //                                        pushes; then what the covenant's INPUT line names, in its order: bytes (a
 //                                        Uint8Array or an array of byte values), or a number for a % input. Anything
 //                                        else is refused: WriterError
+//   svUnlock(key) → unlock               what an SV lock that checks one signature by key asks for, as pay-to-key-hash
+//                                        does (spec §3.3, SV revision 1): the key's secp256k1 signature over HASH256 of
+//                                        the preimage, its type byte 0x01, and the key, two direct pushes. Its script
+//                                        code is the whole lock, so a lock with an OP_CODESEPARATOR, or a signature
+//                                        checked in the unlocking script, needs an unlock of its own
 // A ledger is { get(key), update(key, fn) }: update calls fn(record or null) once, synchronously, and stores what it
 // returns (null deletes), atomically. Records are plain objects of strings and numbers.
-import { tick, judge, declaredVersion, jfCrypto, VersionError, JfHostError, AUTH_V1_KEYS, AUTH_V2_HASHES } from './thread.mjs'
+import { tick, judge, declaredVersion, jfCrypto, VersionError, JfHostError, SvCryptoError, AUTH_V1_KEYS, AUTH_V2_HASHES } from './thread.mjs'
 import { parseEntry } from './entry.mjs'
-import { sha256d, toHex } from './sha256.mjs'
+import { sha256, sha256d, toHex } from './sha256.mjs'
 import { readThread, NOT_ONE } from './thread-reader.mjs'
 import { JF_LIT } from './ops-jf.mjs'
 
@@ -128,7 +136,7 @@ export class WriterError extends Error {}
 export class TickRefused extends WriterError {
   constructor(reason, reasonBytes, built) { super(`the script refuses this tick: ${reason}`); this.reason = reason; this.reasonBytes = reasonBytes; this.tick = built }
 }
-/** The judge has no verdict here (VersionError or JfHostError), so the tick was not sent. */
+/** The judge has no verdict here (VersionError, JfHostError or SvCryptoError), so the tick was not sent. */
 export class NoVerdict extends WriterError {
   constructor(message, cause) { super(`no verdict: ${message}`); this.cause = cause }
 }
@@ -378,7 +386,7 @@ export class ThreadWriter {
     try { v = await judge(built.entry, 0, spent.locking, spent.value, this.crypto) }
     catch (e) {
       if (fresh) await this.#takeBack(key, next)
-      if (e instanceof VersionError || e instanceof JfHostError) throw new NoVerdict(e.message, e)
+      if (e instanceof VersionError || e instanceof JfHostError || e instanceof SvCryptoError) throw new NoVerdict(e.message, e)
       throw e
     }
     if (!v.accepted) {
@@ -587,4 +595,17 @@ export const basicUnlock = (key, inputs = []) => {
   }
   unlock.size = size
   return unlock
+}
+
+/**
+ * The unlocking script of an SV lock that checks one signature by key, as pay-to-key-hash does: <signature> <key>, two
+ * direct pushes, the signature strict DER with the type byte 0x01 after it (spec §3.3, SV revision 1, rule 2). The key
+ * is secp256k1, as an append key is: given SHA-256 of the preimage, it signs HASH256 of it, BIP143's digest. A DER
+ * signature is 70 to 72 bytes, so its size is not known before signing: the writer checks the limit again once the
+ * tick is built.
+ */
+export const svUnlock = key => async pre => {
+  const sig = [...bytes(await key.sign(Uint8Array.from(sha256(pre)))), 0x01]
+  const pub = bytes(key.publicKey)
+  return Uint8Array.from([sig.length, ...sig, pub.length, ...pub])
 }

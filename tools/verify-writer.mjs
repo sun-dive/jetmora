@@ -4,7 +4,8 @@
 //   node tools/verify-writer.mjs [--no-browser]
 //
 // The service is staged in a temp folder by running .cpanel.yml's thread-service lines, as server/verify-tip.php does,
-// and served by php -S. Most threads are the BASIC covenant verify-tip.php compiles (basic/basic-jf.mjs): signed by the
+// and served by php -S. Where .cpanel.yml does not deploy the SV set, an SV tick first gets that service's no verdict
+// (501); then the set's four files are staged beside it, and resend() lands the very bytes. Most threads are the BASIC covenant verify-tip.php compiles (basic/basic-jf.mjs): signed by the
 // owner over HASH256(PREIMAGE), value + 1 with nSequence that number, the same script. Some are a signed lock, which
 // takes any successor its owner signs, so a tick can carry what a post would. Keys are WebCrypto Ed25519 keys, as a
 // page's are. Ticks are written by tools/thread-writer.mjs and read back by tools/thread-reader.mjs:
@@ -45,6 +46,11 @@
 //   pruned    bodies pruned by the store's retention: each a gap, by position and seq, its entry a 410; the writer that
 //             wrote the tip extends the thread, and a writer with no tick of its own in it does not
 //   genesis   a service that gives another script for a genesis is caught
+//   sv        SV threads, pay-to-key-hash, the covenant signed with a secp256k1 key (node's here; a page's is its wallet's,
+//             as WebCrypto has none), each append with an Ed25519 key, then with a secp256k1 one: ticks land and read
+//             back with PHP's verdicts. A tick signed by another key, with BSV's type byte 0x41, or over SHA-256 of the
+//             preimage alone, is refused here and never sent, the service refusing the first in the same words; a judge
+//             with no ecdsaVerify gives no verdict. Two ticks put past the judge are refused by position
 //   pins      SERVICE_LIMITS and the reader's words held to server/append.php's source
 //   layers    the cross-thread attack against copies with each of its two guards taken out: either one alone holds
 //   mutants   the writer, the reader, the client and tick() altered in copies: each copy must fail a scenario above
@@ -58,6 +64,7 @@
 // One temp folder per run, removed however the run ends, with the server and the browser; what a run killed outright
 // left behind is cleared by the next (tools/run-folder.mjs).
 import { execFileSync } from 'node:child_process'
+import { generateKeyPairSync, sign as nodeSign } from 'node:crypto'
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync, rmSync, existsSync, openSync, closeSync } from 'node:fs'
 import { createServer, connect } from 'node:net'
 import { join, dirname } from 'node:path'
@@ -70,6 +77,7 @@ import { serializeEntry, varint } from './entry.mjs'
 import { preimage } from './preimage.mjs'
 import { versionBuild } from './dispatch.mjs'
 import { JF_LIT, JF_WORD } from './ops-jf.mjs'
+import { jfCrypto } from './jf-crypto.mjs'
 import { runFolder } from './run-folder.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..')
@@ -169,17 +177,41 @@ const UNDECLARED = Uint8Array.of(W['2DROP'], W.TRUE)
 /** Its unlocking script: the owner's signature over HASH256(PREIMAGE), one direct push, 65 bytes */
 const signedUnlock = key => { const u = async pre => Uint8Array.from([64, ...await key.sign(Uint8Array.from(sha256d(pre)))]); u.size = 65; return u }
 
+// ── SV revision 1: BSV script, its signatures secp256k1 ──
+const SV1 = versionBuild('SV', 1)
+/** VER and SV revision 1, which an SV lock starts with */
+const SV_DECLARATION = [0xd1, 0x01, 0x00, 0x53, 0x56]
+/** A secp256k1 key as the writer takes one, node's: its 33-byte key, and a DER signature over SHA-256 of what it is
+ *  given. A page's is its wallet's: WebCrypto has no secp256k1 */
+const secpKey = () => {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'secp256k1' })
+  const spki = publicKey.export({ format: 'der', type: 'spki' }), p = spki.subarray(spki.length - 65)
+  return { publicKey: Uint8Array.of(p[64] & 1 ? 3 : 2, ...p.subarray(1, 33)), sign: async b => Uint8Array.from(nodeSign('sha256', b, privateKey)) }
+}
+/** An SV lock, pay-to-key-hash: VER SV 1, DUP HASH160 <the key's HASH160> EQUALVERIFY CHECKSIG */
+const svLock = key => Uint8Array.from([...SV_DECLARATION, 0x76, 0xa9, 0x14, ...ripemd160(Uint8Array.from(sha256(key.publicKey))), 0x88, 0xac])
+/** Its unlocking script with the signature made otherwise: by another key, over other bytes, or with another type byte */
+const svUnlockWith = (key, { signer = key, over = pre => sha256(pre), type = 0x01 } = {}) =>
+  async pre => { const sig = [...await signer.sign(Uint8Array.from(over(pre))), type]; return Uint8Array.from([sig.length, ...sig, key.publicKey.length, ...key.publicKey]) }
+const SVK = secpKey()
+/** The SV set's files, which the service needs to judge SV ticks, as server/ holds them */
+const SV_FILES = ['interpreter-sv.php', 'ops-sv.php', 'number-sv.php', 'wallet/bsv/transaction.php']
+
 /** The PHP judge, CovenantThread::judge, through tools/judge-run.php */
 const judgePhp = cases => cases.length === 0 ? [] : JSON.parse(execFileSync('php', [join(HERE, 'judge-run.php'), 'judge'],
   { input: JSON.stringify(cases), maxBuffer: 1 << 28, stdio: ['pipe', 'pipe', 'inherit'] }).toString())
-/** A reader's verdict in judge-run.php's form */
+/** A reader's verdict in judge-run.php's form: a JF stack is cells, an SV stack byte strings, in hex */
 const norm = v => v.noVerdict ? { noVerdict: v.noVerdict, message: v.message }
-                : v.stack !== undefined ? { accepted: v.accepted, stack: v.stack.map(String) } : { accepted: false, error: hex(v.reasonBytes) }
-/** Every tick the reader judged by its script, judged again by the PHP judge against the same output */
+                : v.stack !== undefined ? { accepted: v.accepted, stack: v.stack.map(x => x instanceof Uint8Array ? hex(x) : String(x)) }
+                : { accepted: false, error: hex(v.reasonBytes) }
+/** Every tick the reader judged by its script, judged again by the PHP judge against the same output. For a lock that
+ *  declares SV revision 1, a refusal by an error is one answer in either judge's words (tools/verify-sv-tick.mjs) */
 function phpAgrees(report) {
   const judged = report.ticks.filter(t => t.spent)
   const php = judgePhp(judged.map(t => ({ entry: hex(t.bytes), input: 0, lock: hex(t.spent.locking), value: le64(t.spent.value) })))
-  return { judged: judged.length, differ: judged.filter((t, k) => JSON.stringify(norm(t.verdict)) !== JSON.stringify(php[k])) }
+  const alike = (t, a, b) => JSON.stringify(a) === JSON.stringify(b) || (hex(t.spent.locking).startsWith(hex(SV_DECLARATION))
+    && a.accepted === false && b.accepted === false && typeof a.error === 'string' && typeof b.error === 'string')
+  return { judged: judged.length, differ: judged.filter((t, k) => !alike(t, norm(t.verdict), php[k])) }
 }
 
 /** The store, through the staged service's own store.php, past the append rule: as a host with a fault would hold it */
@@ -801,6 +833,94 @@ const SCENARIOS = {
     c.ok(rep.count === 0 && same(rep.tip.hash, T.id) && same(rep.genesis.script, T.script) && rep.tip.index === 0,
          'the true genesis is read: no ticks, and the tip is the genesis, at tick index 0')
   },
+
+  async sv(M, c) {
+    // the covenant's signature secp256k1, as BSV script has no Ed25519; the append's by an Ed25519 key, then a secp256k1 one
+    for (const [scheme, key] of [['Ed25519', OWNER], ['secp256k1', SVK]]) {
+      const T = await thread(`sv ${scheme}`, key, { script: svLock(SVK) })
+      const { w, service } = writerOf(M, T, { key, unlock: M.svUnlock(SVK) })
+      const st = []
+      for (let k = 0; k < 4; k++) { service.packed = k % 2 === 1; st.push((await w.write(bump(1))).status) }
+      c.ok(st.every(s => s === 201), `an SV thread, pay-to-key-hash signed with a secp256k1 key, each append signed with ${scheme === 'Ed25519' ? 'an' : 'a'} ${scheme} key: four ticks land, over JSON and packed in turn (${st.join(' ')})`)
+      const rep = await M.readThread(SERVICE, T.id)
+      c.ok(rep.count === 4 && rep.complete && rep.ticks.every(x => x.link === true && x.verdict?.accepted === true) && same(rep.tip.hash, w.tip.hash)
+           && parseEntryVersion(rep.tip.bytes) === SV1, 'read back: four ticks naming SV 1, each linked and accepted; the reader\'s tip is the writer\'s')
+      const { judged, differ } = phpAgrees(rep)
+      c.ok(judged === 4 && differ.length === 0, `each verdict is CovenantThread::judge's (${judged - differ.length}/${judged})`)
+    }
+
+    // refused here, and never sent; then the right tick lands
+    const T = await thread('sv refused', OWNER, { script: svLock(SVK) })
+    const { w, t, ledger } = writerOf(M, T, { unlock: M.svUnlock(SVK) })
+    await w.write(bump(1))
+    const sent = t.appends(), OTHER_SECP = secpKey()
+    const e1 = await thrown(() => w.write(bump(1), { unlock: svUnlockWith(SVK, { signer: OTHER_SECP }) }))
+    c.ok(e1 instanceof M.TickRefused && t.appends() === sent, `signed by another key: refused here, and not sent (${e1?.reason})`)
+    let words = null
+    if (e1 instanceof M.TickRefused) {
+      const a = await SERVICE.append(T.id, e1.tick.bytes, OWNER.publicKey, await OWNER.sign(e1.tick.bytes))
+      words = a.reasonBytes ? hex(a.reasonBytes) : null
+      c.ok(a.status === 422 && words === hex(e1.reasonBytes),
+           `...and sent to the service straight, it refuses it in the same words, byte for byte: "${a.reason}"`)
+    }
+    const e2 = await thrown(() => w.write(bump(1), { unlock: svUnlockWith(SVK, { type: 0x41 }) }))
+    c.ok(e2 instanceof M.TickRefused && t.appends() === sent, `signed with BSV's type byte, 0x41: refused here, and not sent (${e2?.reason})`)
+    const e3 = await thrown(() => w.write(bump(1), { unlock: svUnlockWith(SVK, { over: pre => pre }) }))
+    c.ok(e3 instanceof M.TickRefused && t.appends() === sent, `signed over SHA-256 of the preimage, not HASH256: refused here, and not sent (${e3?.reason})`)
+    // on the same ledger, so it stands on the tip this writer wrote without reading the thread, and reaches the judge
+    const noEcdsa = Object.fromEntries(Object.entries(jfCrypto).filter(([n]) => n !== 'ecdsaVerify'))
+    const blind = new M.ThreadWriter({ service: w.service, genesis: T.id, key: OWNER, unlock: M.svUnlock(SVK), ledger, crypto: noEcdsa })
+    const e4 = await thrown(() => blind.write(bump(1)))
+    c.ok(e4 instanceof M.NoVerdict && t.appends() === sent, `a judge with no ecdsaVerify gives no verdict, so nothing is sent: ${e4?.message}`)
+    const r = await w.write(bump(1))
+    c.ok(r.status === 201, `then the tick its key signs lands (${r.status})`)
+
+    // ticks put straight into the store, past the judge: each refused by position, the run that ends false in the
+    // service's own words
+    const put = b => store('append', hex(T.id), hex(b))
+    const lock = svLock(SVK)
+    const f = await tick(r.hash, 0, lock, 2n, [{ value: 3n, locking: lock }], 3, svUnlockWith(SVK, { signer: OTHER_SECP }), SV1)
+    put(f.bytes)
+    const g = await tick(f.hash, 0, lock, 3n, [{ value: 4n, locking: lock }], 4, svUnlockWith(SVK, { type: 0x41 }), SV1)
+    put(g.bytes)
+    const rep = await M.readThread(SERVICE, T.id)
+    const kinds = rep.problems.map(p => `${p.position} ${p.kind}`).join(', ')
+    c.ok(rep.count === 4 && kinds === '3 refused, 4 refused', `two put past the judge, refused by position: ${kinds}`)
+    const v3 = rep.ticks[2]?.verdict
+    c.ok(words !== null && v3?.reasonBytes && hex(v3.reasonBytes) === words && v3.stack?.length === 1,
+         `the one that ends false: its stack, and the service's words, byte for byte: "${v3?.reason}"`)
+    const { judged, differ } = phpAgrees(rep)
+    c.ok(judged === 4 && differ.length === 0, `each verdict is CovenantThread::judge's, the refusal by an error in either judge's words (${judged - differ.length}/${judged})`)
+    // with no ecdsaVerify, each tick that reaches a signature check gets no verdict; the type byte refuses before one
+    const blindRep = await M.readThread(SERVICE, T.id, { crypto: noEcdsa })
+    const blindKinds = blindRep.problems.map(p => `${p.position} ${p.kind}`).join(', ')
+    c.ok(blindKinds === '1 no verdict, 2 no verdict, 3 no verdict, 4 refused',
+         `read with no ecdsaVerify: no verdict where a signature is checked, never a refusal (${blindKinds})`)
+  },
+}
+
+/** The nVersion a tick's bytes name: their first four bytes, little-endian */
+function parseEntryVersion(b) { return (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0 }
+
+// ── the SV set: the service as .cpanel.yml deploys it does not ship it; staged beside it, an SV tick lands ───────────────
+console.log('\n── the SV set: an SV tick, and the service as .cpanel.yml deploys it ──')
+{
+  const T = await thread('sv first', OWNER, { script: svLock(SVK) })
+  const { w } = writerOf(REAL, T, { unlock: REAL.svUnlock(SVK) })
+  if (!existsSync(join(DOCROOT, 'threads/interpreter-sv.php'))) {
+    const a = await w.write(bump(1))
+    ok(a.status === 501 && /does not ship interpreter-sv\.php/.test(a.error ?? ''),
+       `.cpanel.yml does not deploy the SV set: judged here and sent, the tick gets no verdict there (${a.status}: ${a.error})`)
+    for (const f of SV_FILES) {
+      mkdirSync(dirname(join(DOCROOT, 'threads', f)), { recursive: true })
+      copyFileSync(join(ROOT, 'server', f), join(DOCROOT, 'threads', f))
+    }
+    const r = await w.resend()
+    ok(r?.status === 201 && same(r.bytes, a.bytes), `its ${SV_FILES.length} files staged beside the service: resend() lands the very bytes it sent (${r?.status})`)
+  } else {
+    const a = await w.write(bump(1))
+    ok(a.status === 201, `.cpanel.yml deploys the SV set: an SV tick lands (${a.status})`)
+  }
 }
 
 for (const [name, run] of Object.entries(SCENARIOS)) {
@@ -864,6 +984,12 @@ console.log('\n── mutants: the modules altered in copies; each copy must fai
     ['thread-writer.mjs', 'resend() sends one tick, and does not walk on', '      if (!a.landed) break', '      break', ['putback']],
     ['thread-writer.mjs', 'basicUnlock leaves the inputs out', 'const parts = [push(sig), push(bytes(key.publicKey)), ...carried]', 'const parts = [push(sig), push(bytes(key.publicKey))]', ['inputs']],
     ['thread-writer.mjs', 'basicUnlock\'s size leaves the inputs out', ' + carried.reduce((n, b) => n + b.length, 0)', '', ['inputs']],
+    ['thread-writer.mjs', 'svUnlock: BSV\'s type byte, 0x41', 'sha256(pre)))), 0x01]', 'sha256(pre)))), 0x41]', ['sv']],
+    ['thread-writer.mjs', 'svUnlock signs the preimage, not SHA-256 of it', 'key.sign(Uint8Array.from(sha256(pre)))', 'key.sign(Uint8Array.from(pre))', ['sv']],
+    ['thread-writer.mjs', 'svUnlock leaves the key out', 'return Uint8Array.from([sig.length, ...sig, pub.length, ...pub])', 'return Uint8Array.from([sig.length, ...sig])', ['sv']],
+    ['thread-writer.mjs', 'SvCryptoError not read as no verdict', ' || e instanceof SvCryptoError) throw new NoVerdict', ') throw new NoVerdict', ['sv']],
+    ['thread-reader.mjs', 'an SV run that ends false given JF\'s words', 'reason: v.error ?? NOT_ONE, reasonBytes: v.errorBytes ??', 'reason: NOT_ONE, reasonBytes:', ['sv']],
+    ['thread-reader.mjs', 'SvCryptoError not read as no verdict', ' || x instanceof SvCryptoError)) throw x', ')) throw x', ['sv']],
     ['thread-reader.mjs', 'the link not checked', 'same(input.prevEntry, before.hash)', 'true', ['reader']],
     ['thread-reader.mjs', 'a pruned body passed over without a gap', '    report.gaps.push({ position, seq })\n', '', ['pruned']],
     ['thread-reader.mjs', 'the output spent taken as output 0, whatever the outpoint', 'before.outputs[input.index]', 'before.outputs[0]', ['reader']],
