@@ -627,18 +627,21 @@ export function unbasicListing(chunks, opts = {}) {
 
 // ── a covenant read back with its words (1.1 beta) ───────────────────────────────────────────────────
 // basic-sv-beta.mjs writes the same frame every time, so the reader checks it piece by piece against what that compiler
-// writes, learning the DIM fields (widths from the state's pushes, number or bytes from the peel) and which preimage
-// fields the frame reads. The program after the frame is read by `unbasic` with every slot named, parsed as BASIC, and
+// writes, learning the DIM fields (their widths from the state's pushes) and which preimage fields the frame reads. The program after the frame is read by `unbasic` with every slot named, parsed as BASIC, and
 // each word's written-out form raised back to the word. Where a form is not recognised it stays as the BASIC it reads
 // as, so nothing is hidden.
 
 import { FRAME, parseBasic, PN, snum, OP as B, COVENANT_SCOPE, THREAD_SCOPE, SV1_DECLARATION, toBytes, scriptCodeVarIntSize, mapReadings } from './basic-sv-1.4-beta.mjs'
 
-const READ_AS = { _ho: 'OUTPUTS_HASH', _v8: 'VALUE', _lock: 'LOCKTIME', _seq: 'SEQUENCE', _tick: 'TICK', TXID: 'TXID' }
+const READ_AS = { _ho: 'OUTPUTS_HASH', _v8: 'VALUE', _lock: 'LOCKTIME', _seq: 'SEQUENCE', _tick: 'TICK', TXID: 'TXID', _sc: 'SCRIPTCODE' }
+/** Every reading of the preimage the compiler can write: the value, the lock time and sequence (a thread's tick index),
+ *  the txid and the script code, each read or not; each in either order. */
+const NEEDS = (thread) => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].map(b => ({ v8: !!(b & 1), txid: !!(b & 4), sc: !!(b & 8),
+  ...(thread ? { tick: !!(b & 2) } : { lock: !!(b & 2), seq: !!(b & 2) }) }))
 const same = (a, b) => a.op === b.op && JSON.stringify(a.data ? Array.from(a.data) : null) === JSON.stringify(b.data ? Array.from(b.data) : null)
 
 /** The frame basic-sv-1.4-beta.mjs writes, for mainnet or (thread) for a jetmora thread, or null:
- *  { layout: [{ width, value }], reads, sc (the script code taken, for THIS), start }. */
+ *  { layout: [{ width, value }], names: what the preimage's reading leaves, deepest first, start }. */
 function frameOf(chunks, thread = false) {
   let i = 0
   const head = []
@@ -653,15 +656,11 @@ function frameOf(chunks, thread = false) {
   const n = head.length
   if (!at(n === 1 ? [{ op: B.OP_SWAP }] : n === 2 ? [{ op: B.OP_ROT }] : [n <= 16 ? { op: B.OP_1 + n - 1 } : PN(n), { op: B.OP_ROLL }])) return null
   if (!at(FRAME.pushTxVerifyOps(thread ? THREAD_SCOPE : COVENANT_SCOPE))) return null
-  const reads = []
-  for (const name of thread ? ['_ho', '_v8', '_tick', 'TXID'] : ['_ho', '_v8', '_lock', '_seq', 'TXID']) {
-    if (at([PN(reads.length), { op: B.OP_PICK }, ...FRAME.PREIMAGE[name]()])) reads.push(name)
-  }
-  if (reads[0] !== '_ho' || reads[1] !== '_v8') return null
-  // the script code, when an output is this script
-  const sc = at([PN(reads.length), { op: B.OP_ROLL }, ...FRAME.PREIMAGE.scriptCode()])
-  if (!at([PN(0)])) return null
-  return { layout: head.map(d => ({ width: d.length, value: d })), reads, sc, start: i }
+  // the preimage, read in one pass, then the outputs begun
+  const read = ['walk', 'used'].flatMap(order => NEEDS(thread).map(need => FRAME.preimageReads(need, thread, order)))
+    .find(r => at([...r.ops, PN(0)]))
+  if (!read) return null
+  return { layout: head.map(d => ({ width: d.length, value: d })), names: read.names, start: i }
 }
 
 // expressions, as basic-sv-beta.mjs's parser makes them
@@ -751,8 +750,7 @@ export function readCovenant(script, names = {}) {
   const body = chunks.slice(frame.start)
   // each field $ until the program shows it a number
   const fields = frame.layout.map((f, i) => ({ ...f, bytes: true, name: names.fields?.[i] ?? `f${i}` }))
-  const after = [...fields.map(f => f.name), ...(frame.sc ? [] : ['PREIMAGE']), ...frame.reads.map(r => READ_AS[r]),
-    ...(frame.sc ? ['SCRIPTCODE'] : []), 'OUTS']
+  const after = [...fields.map(f => f.name), ...frame.names.map(r => READ_AS[r]), 'OUTS']
   // the script code's length, its varint first, and where each field's bytes start in it: after its push's length
   const length = toBytes(all).length, scLength = scriptCodeVarIntSize(length) + length
   const fieldAt = []
@@ -822,7 +820,7 @@ export function readCovenant(script, names = {}) {
     : isCall(x, 'SUBSTR', 3) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null && numOf(x.a[2]) !== null ? [numOf(x.a[1]), numOf(x.a[1]) + numOf(x.a[2])]
       : isCall(x, 'RIGHT', 2) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null ? [scLength - numOf(x.a[1]), scLength] : null
   const sliced = (q, keep) => {
-    if (!frame.sc) return null
+    if (!frame.names.includes('_sc')) return null
     const withs = [], sizes = [], kinds = []
     let pos = 0
     for (const x of q) {

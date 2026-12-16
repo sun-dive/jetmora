@@ -19,6 +19,9 @@
  *   - the DIM fields stay where the script pushes them, each its own slot, no longer dropped and cut back out of the
  *     script code. A % field is then its width's bytes: a number in any form, which a version 2 spend's words read as
  *     that number; where a word reads its bytes, BIN2NUM gives it the number's own form, so a program means what it did
+ *   - the preimage read in one pass and gone, each field only where the program needs it: split where the script code
+ *     starts and where the last 52 bytes do, those walked in order, the txid by SUBSTR; or in the order that leaves
+ *     what a program reads most on top, the script code, then the value
  *   - OUTPUT n = THIS: the script code (LEFT, SUBSTR and RIGHT of it), the fields the output writes put in, and each
  *     other run of it taken from the script code or written field by field, whichever looks fewer bytes. The script
  *     code's length is in the script, so a covenant is built until its length holds still. It is built three ways, the
@@ -1223,20 +1226,80 @@ function pushTxVerifyOps(scope = COVENANT_SCOPE) {
 export const digestFits = (digest, scope = COVENANT_SCOPE) => scope === THREAD_SCOPE || (digest[31] <= 0x7e &&
   ((digest[0] >= 0x01 && digest[0] <= 0x7f) || (digest[0] === 0x00 && digest[1] >= 0x80)))
 
-/** `width` bytes, `fromEnd` bytes from the preimage's end: BIP143 puts the last fields at fixed distances there. */
-const tailOps = (fromEnd, width) => [
-  op(OP.OP_SIZE), p1(fromEnd), op(OP.OP_SUB), op(OP.OP_SPLIT), op(OP.OP_NIP), p1(width), op(OP.OP_SPLIT), op(OP.OP_DROP),
-]
-/** From the preimage on top, each leaves one field in its place. */
-const PREIMAGE = {
-  _ho: () => tailOps(40, 32),
-  _v8: () => tailOps(52, 8),
-  _seq: () => tailOps(44, 4),
-  _lock: () => [...tailOps(8, 4), p1(0x00), op(OP.OP_CAT), op(OP.OP_BIN2NUM)],
-  // a thread's tick index, nSequence, widened to five bytes as the lock time is, so ffffffff reads as itself
-  _tick: () => [...tailOps(44, 4), p1(0x00), op(OP.OP_CAT), op(OP.OP_BIN2NUM)],
-  TXID: () => [p1(68), op(OP.OP_SPLIT), op(OP.OP_NIP), p1(32), op(OP.OP_SPLIT), op(OP.OP_DROP)],
-  scriptCode: () => [p1(104), op(OP.OP_SPLIT), op(OP.OP_NIP), op(OP.OP_SIZE), p1(52), op(OP.OP_SUB), op(OP.OP_SPLIT), op(OP.OP_DROP)],
+/**
+ * The preimage on top, read in one pass and gone: what `need` asks for, from BIP143's places. The outpoint's txid is
+ * at 68 and the script code (_sc, its varint first) at 104; the last 52 bytes are the value (_v8), the sequence
+ * (_seq, or on a thread _tick, the tick index), hashOutputs (_ho, always), the lock time (_lock) and the type. The
+ * lock time and the tick index are widened with a zero byte, so a number past 2^31 reads as itself. `order`: 'walk',
+ * the fewest bytes, each in the place's order; 'used', a few more, the txid deepest and then hashOutputs, the lock
+ * time, the sequence, the value and the script code on top, as a program reads them most.
+ * → { ops, names: what it leaves, deepest first }
+ */
+function preimageReads(need, thread = false, order = 'walk') {
+  const ops = [], names = []
+  const num = (n) => ops.push(n >= 1 && n <= 16 ? op(OP.OP_1 + n - 1) : PN(n))
+  const o = (...cs) => cs.forEach(c => ops.push(op(c)))
+  const seqName = thread && need.tick ? '_tick' : need.seq ? '_seq' : null
+  if (order === 'used') {
+    if (need.txid) { o(OP.OP_DUP); num(68); num(32); o(OP.OP_SUBSTR, OP.OP_SWAP); names.push('TXID') }
+    if (need.sc) { o(OP.OP_SIZE); num(52); o(OP.OP_SUB, OP.OP_SPLIT); names.push('_front') } else { num(52); o(OP.OP_RIGHT) }
+    // the last 52: the value and sequence (12 bytes), hashOutputs, the lock time
+    if (need.v8 || seqName) { num(12); o(OP.OP_SPLIT); names.push('_vs') }
+    if (need.lock) { num(32); o(OP.OP_SPLIT); names.push('_ho'); num(4); o(OP.OP_LEFT); ops.push(p1(0x00)); o(OP.OP_CAT); names.push('_lock') }
+    else if (need.v8 || seqName) { num(32); o(OP.OP_LEFT); names.push('_ho') }
+    else { num(12); num(32); o(OP.OP_SUBSTR); names.push('_ho') }
+    if (need.v8 || seqName) {
+      o(need.lock ? OP.OP_ROT : OP.OP_SWAP)
+      names.splice(names.indexOf('_vs'), 1)
+      if (need.v8 && seqName) {
+        num(8); o(OP.OP_SPLIT)
+        if (seqName === '_tick') { ops.push(p1(0x00)); o(OP.OP_CAT) }
+        o(OP.OP_SWAP); names.push(seqName, '_v8')
+      } else if (need.v8) { num(8); o(OP.OP_LEFT); names.push('_v8') }
+      else { num(4); o(OP.OP_RIGHT); if (seqName === '_tick') { ops.push(p1(0x00)); o(OP.OP_CAT) } names.push(seqName) }
+    }
+    if (need.sc) {
+      const d = names.length - 1 - names.indexOf('_front')
+      if (d === 1) o(OP.OP_SWAP); else if (d === 2) o(OP.OP_ROT); else if (d > 2) { num(d); o(OP.OP_ROLL) }
+      num(104); o(OP.OP_SPLIT, OP.OP_NIP)
+      names.splice(names.indexOf('_front'), 1)
+      names.push('_sc')
+    }
+    return { ops, names }
+  }
+  const tail = [...(need.v8 ? [['_v8', 0, 8]] : []), ...(seqName ? [[seqName, 8, 4]] : []), ['_ho', 12, 32], ...(need.lock ? [['_lock', 44, 4]] : [])]
+  if (need.sc) {
+    num(104); o(OP.OP_SPLIT)
+    if (need.txid) names.push('_head'); else o(OP.OP_NIP)
+    o(OP.OP_SIZE); num(52); o(OP.OP_SUB, OP.OP_SPLIT)
+    names.push('_sc')
+  } else {
+    if (need.txid) { o(OP.OP_DUP); num(68); num(32); o(OP.OP_SUBSTR, OP.OP_SWAP); names.push('TXID') }
+    num(52); o(OP.OP_RIGHT)
+  }
+  let pos = 0
+  tail.forEach(([name, at, w], k) => {
+    const widen = name === '_lock' || name === '_tick'
+    if (k === tail.length - 1) {
+      if (at > pos) { num(at - pos); num(w); o(OP.OP_SUBSTR) } else { num(w); o(OP.OP_LEFT) }
+      if (widen) { ops.push(p1(0x00)); o(OP.OP_CAT) }
+    } else {
+      if (at > pos) { num(at - pos); o(OP.OP_SPLIT, OP.OP_NIP) }
+      num(w); o(OP.OP_SPLIT)
+      if (widen) { o(OP.OP_SWAP); ops.push(p1(0x00)); o(OP.OP_CAT, OP.OP_SWAP) }
+      pos = at + w
+    }
+    names.push(name)
+  })
+  if (need.sc && need.txid) {
+    // the first 104 bytes, under the script code and the last 52's fields: the txid at 68
+    const d = names.length - 1 - names.indexOf('_head')
+    if (d === 1) o(OP.OP_SWAP); else if (d === 2) o(OP.OP_ROT); else { num(d); o(OP.OP_ROLL) }
+    num(68); num(32); o(OP.OP_SUBSTR)
+    names.splice(names.indexOf('_head'), 1)
+    names.push('TXID')
+  }
+  return { ops, names }
 }
 
 /** The covenant's statements, read only where the program is a covenant's. */
@@ -1399,7 +1462,7 @@ function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLeng
   const C = (f, ...a) => ({ t: 'call', f, a })
   const bin = (o, l, r) => ({ t: 'bin', op: o, l, r })
   const verify = (e) => ({ t: 'verify', e })
-  const need = { sig: false, lock: false, seq: false, tick: false, txid: false, sc: false }
+  const need = { sig: false, lock: false, seq: false, tick: false, txid: false, sc: false, v8: false }
   const thread = target === 'thread'
   const fields = new Map(layout.map(f => [f.name, f]))
 
@@ -1482,6 +1545,7 @@ function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLeng
         if (s.n !== count) throw new Error(`BASIC: OUTPUT ${s.n} on a path that has stated ${count}: outputs are numbered 0, 1, 2 … in order`)
         // PAY: the value, then the pay-to-key-hash lock with its length; on a thread, the lock's declaration first
         const payHead = thread ? [0x1e, ...SV1_DECLARATION, 0x76, 0xa9, 0x14] : [0x19, 0x76, 0xa9, 0x14]
+        if (s.kind === 'this') need.v8 = true
         const bytes = s.kind === 'this'
           ? C('CAT', V('_v8'), thisScript(s.withs, out))
           : C('CAT', C('CAT', C('CAT', C('NUM2BIN', s.amount, N(8)), B(payHead)), C('HASH160', s.key)), B([0x88, 0xac]))
@@ -1527,7 +1591,7 @@ function bringUp(a, name) {
   a.st.push(name)
 }
 
-function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, mode = 'best') {
+function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, mode = 'best', order = 'walk') {
   const layout = [], inputs = [], body = []
   let running = false
   for (const s of prog) {
@@ -1554,17 +1618,10 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, m
   stateChunks(layout, env.state ?? {}).forEach((c, i) => a.raw(c, 0, [layout[i].name]))
   bringUp(a, '_pre')
   a.ops.push(...pushTxVerifyOps(target === 'thread' ? THREAD_SCOPE : COVENANT_SCOPE))
-  const read = (name) => { a.pick('_pre', name); a.ops.push(...PREIMAGE[name]()) }
-  read('_ho'); read('_v8')
-  if (low.need.lock) read('_lock')
-  if (low.need.seq) read('_seq')
-  if (low.need.tick) read('_tick')
-  if (low.need.txid) read('TXID')
-  // the script code, for an output written as this script; otherwise the preimage is left where it is
-  if (low.need.sc) {
-    if (a.depth('_pre') !== 0) a.roll('_pre')
-    a.ops.push(...PREIMAGE.scriptCode()); a.rename('_sc')
-  }
+  const reads = preimageReads(low.need, target === 'thread', order)
+  a.ops.push(...reads.ops)
+  a.st.pop()
+  a.st.push(...reads.names)
 
   const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v })
   const C = (f, ...x) => ({ t: 'call', f, a: x })
@@ -1591,24 +1648,25 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, m
  * → { ops, script (bytes), layout, inputs, signed, assigned, unrolled, target }. The first field's data starts one
  * byte into the script, after the varint BIP143 puts in front of the script code, and on a thread after the lock's
  * declaration too; and an output written from the script code's slices holds its length: so the script is built until
- * its length holds still, starting from a length past any covenant's. It is built three ways, THIS writing the script
- * code's runs as they look cheapest, every run it can from the script code, or every field, and the smallest kept (the
- * first of those when they are alike).
+ * its length holds still, starting from a length past any covenant's. It is built six ways, THIS writing the script
+ * code's runs as they look cheapest, every run it can from the script code, or every field, each with the preimage
+ * read in either order, and the smallest kept (the first of those when they are alike).
  */
 export function compileCovenant(src, env = {}) {
   const { prog, target } = parseSource(src, true)
   const head = target === 'thread' ? SV1_DECLARATION.length : 0
-  const build = (mode) => {
+  const build = ([mode, order]) => {
     let len = 0x10000
     for (let builds = 1; ; builds++) {
-      const c = covenantOps(prog, env, scriptCodeVarIntSize(len) + head + 1, target, scriptCodeVarIntSize(len) + len, mode)
+      const c = covenantOps(prog, env, scriptCodeVarIntSize(len) + head + 1, target, scriptCodeVarIntSize(len) + len, mode, order)
       const script = toBytes(c.ops)
       if (script.length === len) return { ...c, script }
       if (builds === 8) throw new Error('BASIC: the covenant\'s length did not hold still in 8 builds')
       len = script.length
     }
   }
-  return ['best', 'slices', 'fields'].map(build).reduce((x, y) => y.script.length < x.script.length ? y : x)
+  return ['walk', 'used'].flatMap(order => ['best', 'slices', 'fields'].map(mode => [mode, order])).map(build)
+    .reduce((x, y) => y.script.length < x.script.length ? y : x)
 }
 
 /**
@@ -1630,5 +1688,5 @@ export function covenantUnlock(cov, { sig = [], inputs = {}, spenderOutputs = []
 }
 
 /** For the reader (unbasic-sv-1.4-beta.mjs): the frame's runs as this compiler writes them, and its parser. */
-export const FRAME = Object.freeze({ pushTxVerifyOps, PREIMAGE })
+export const FRAME = Object.freeze({ pushTxVerifyOps, preimageReads })
 export const parseBasic = (src, cov = false) => parseProgram(src, cov)

@@ -7,7 +7,7 @@
 //             model, or the same refusal in the same words
 //   covenants the covenants 1.3 beta's test compiles, mainnet and thread: the state pushed as 1.3 beta pushes it, the
 //             fields left there and the preimage brought up from under them, then 1.4 beta's frame; at least 414 bytes
-//             fewer on mainnet, 139 on a thread (but SHORT, below). A mainnet covenant read back as 1.3 beta reads its own (but
+//             fewer on mainnet, 139 on a thread. A mainnet covenant read back as 1.3 beta reads its own (but
 //             READS, below), its fields' kinds told from how it writes and reads them; every reading compiled again to its bytes
 //   spends    the test covenant and each of the others on BSV mainnet, spent as they should be and in ways they refuse:
 //             each spend built for 1.3 beta and for 1.4 beta (its funding input's nSequence counted down until the digest
@@ -16,6 +16,8 @@
 //             digest fits, refused
 //   frame     the mainnet frame alone on many spends: one whose digest fits taken, every other refused, and every
 //             signature it writes has a low S
+//   reads     the preimage read for every need, in either order, mainnet and thread, on a real preimage: each name
+//             holds its field's bytes
 //   ticks     the test covenant on a thread, its ticks judged by both thread judges as 1.3 beta's test judges them
 import fs from 'node:fs'
 import zlib from 'node:zlib'
@@ -28,7 +30,7 @@ import * as reader13 from '../unbasic-sv-1.3-beta.mjs'
 import { tick, judge } from '../../tools/thread.mjs'
 import { versionBuild } from '../../tools/dispatch.mjs'
 import { parseEntry } from '../../tools/entry.mjs'
-import { verifySpend, bip143Preimage, serializeTx } from '../../tools/spend-sv.mjs'
+import { verifySpend, bip143Preimage, serializeTx, runScript } from '../../tools/spend-sv.mjs'
 import { jfCrypto } from '../../tools/jf-crypto.mjs'
 
 const here = new URL('.', import.meta.url).pathname
@@ -156,13 +158,11 @@ function frameSwapped(src, state, thread) {
   const O = v14.OP
   const up = fields === 1 ? [{ op: O.OP_SWAP }] : fields === 2 ? [{ op: O.OP_ROT }] : [{ op: O.OP_1 + fields - 1 }, { op: O.OP_ROLL }]
   if (runAt(b.ops, [...up, ...v14.FRAME.pushTxVerifyOps(scope)]) !== decl + fields) return 'the preimage is not brought up to the frame'
-  const fewer = (thread ? 139 : 414) - (SHORT[src] ?? 0)
+  const fewer = thread ? 139 : 414
   if (b.script.length > a.script.length - fewer) return `${a.script.length} → ${b.script.length} bytes, not ${fewer} or more fewer`
   return true
 }
-// one field written by several outputs: each output takes its own slices of the script code, where 1.3 beta's peel cut
-// them once for all, so the covenant is this many bytes short of the frame's saving
-const SHORT = { 'DIM n%2\nINPUT a%1\nIF a = 1 THEN\n  OUTPUT 0 = THIS WITH n = 1\nELSE IF a = 2 THEN\n  OUTPUT 0 = THIS WITH n = 2\nELSE\n  OUTPUT 0 = THIS WITH n = 3\nEND IF\n': 8 }
+
 let swapped = 0, readSame = 0, readBack = 0
 for (const [src, state, names] of ROUND) {
   const id = JSON.stringify(src.slice(0, 40))
@@ -350,6 +350,31 @@ for (const [k, x] of edges.entries()) {
 check(lowS === fitting, `${fitting - lowS} signatures with a high S`)
 check(fitting > FRAMES / 8 && fitting < FRAMES / 2.5, `${fitting} of ${FRAMES} digests fit; about one in four should`)
 
+// ── the preimage read for every need, in either order, mainnet and thread ───────────────────────────────────────────
+// each name its field's bytes: TXID at 68, the script code from 104, and from the last 52 the value, the sequence (a
+// thread's tick index, widened with a zero byte), hashOutputs and the lock time (widened with a zero byte)
+let readsRight = 0, readsTried = 0
+{
+  const lock = Uint8Array.from(v14.compileCovenant(SRC, { state: base }).script)
+  const tx = { version: 2, locktime: 1_800_000_123, outputs: [{ value: 900n, script: p2pkh(NEW.pub) }],
+    inputs: [{ txid: PREV, vout: 3, script: new Uint8Array(0), sequence: 0xfffffff0 }] }
+  const pre = [...bip143Preimage(tx, 0, lock, 777n, 0x41)], n = pre.length
+  const want = { TXID: pre.slice(68, 100), _sc: pre.slice(104, n - 52), _v8: pre.slice(n - 52, n - 44), _seq: pre.slice(n - 44, n - 40),
+    _tick: [...pre.slice(n - 44, n - 40), 0], _ho: pre.slice(n - 40, n - 8), _lock: [...pre.slice(n - 8, n - 4), 0] }
+  for (const thread of [false, true]) for (const order of ['walk', 'used']) for (let b = 0; b < 16; b++) {
+    const need = { v8: !!(b & 1), txid: !!(b & 4), sc: !!(b & 8), ...(thread ? { tick: !!(b & 2) } : { lock: !!(b & 2), seq: !!(b & 2) }) }
+    const asked = [need.txid && 'TXID', need.sc && '_sc', need.v8 && '_v8', thread ? need.tick && '_tick' : need.seq && '_seq', '_ho', need.lock && '_lock'].filter(Boolean)
+    const r = v14.FRAME.preimageReads(need, thread, order)
+    const run = await runScript(Uint8Array.from(v14.toBytes([v14.pushData(pre), ...r.ops])), jfCrypto)
+    const stack = (run.stack ?? []).map((x) => hex(x))
+    readsTried++
+    const right = r.names.length === asked.length && asked.every((nm) => r.names.includes(nm))
+      && stack.length === r.names.length && r.names.every((nm, k) => stack[k] === hex(want[nm]))
+    check(right, `the preimage read, ${thread ? 'thread' : 'mainnet'}, ${order}, ${asked.join(' ')}: ${r.names.join(' ')} → ${run.error ?? stack.map((x) => x.slice(0, 8)).join(' ')}`)
+    if (right) readsRight++
+  }
+}
+
 // ── a thread's covenant: its ticks, judged by both thread judges ─────────────────────────────────────────────────────
 const TSRC = 'VERSION SV 1\n' + SRC
 const SV1 = versionBuild('SV', 1)
@@ -416,5 +441,6 @@ console.log(`\n${fail === 0 ? '✅' : '⚠'}  ${pass} passed, ${fail} failed   [
   `1.4 beta's frame, and smaller by at least the frame; ${readSame} read as ` +
   `1.3 beta reads its own, ${readBack} readings, mainnet and thread, compiled again to their bytes; ${spendsRight} of ${built.length} mainnet ` +
   `spends judged as they should be by both judges, 1.4 beta's after ${(tries14 / built14).toFixed(1)} tries each; the frame alone ` +
-  `on ${FRAMES} spends, ${fitting} fitting, every S low, and ${edgesRight} of ${EDGES.length} digests at the edges judged by digestFits and both judges alike; ${ticksRight} of ${TICKS.length} ticks judged as they should be by both judges]`)
+  `on ${FRAMES} spends, ${fitting} fitting, every S low, and ${edgesRight} of ${EDGES.length} digests at the edges judged by digestFits and both judges alike; ` +
+  `the preimage read ${readsRight} of ${readsTried} ways as it should be; ${ticksRight} of ${TICKS.length} ticks judged as they should be by both judges]`)
 process.exitCode = fail === 0 ? 0 : 1
