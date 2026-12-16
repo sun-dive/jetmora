@@ -4,7 +4,8 @@
  *
  * A beta beside unbasic-sv-1.3-beta.mjs, which is never edited: it began as that file's copy, and every script 1.3 beta
  * reads, 1.4 beta reads the same (test/unbasic-sv-1.4-beta.mjs replays the corpus). What it changes is the covenant
- * `readCovenant` reads back with its words: one basic-sv-1.4-beta.mjs compiles, its frame that compiler's.
+ * `readCovenant` reads back with its words: one basic-sv-1.4-beta.mjs compiles, its frame that compiler's, and an
+ * OUTPUT n = THIS written from slices of the script code (LEFT, SUBSTR, RIGHT) as well as field by field.
  *
  * 1.3 beta, as it began from 1.2 beta (unbasic-sv-1.2-beta.mjs): every script 1.2 beta reads, 1.3 beta reads the same.
  * What it adds is what
@@ -629,13 +630,13 @@ export function unbasicListing(chunks, opts = {}) {
 // each word's written-out form raised back to the word. Where a form is not recognised it stays as the BASIC it reads
 // as, so nothing is hidden.
 
-import { FRAME, parseBasic, PN, snum, OP as B, COVENANT_SCOPE, THREAD_SCOPE, SV1_DECLARATION } from './basic-sv-1.4-beta.mjs'
+import { FRAME, parseBasic, PN, snum, OP as B, COVENANT_SCOPE, THREAD_SCOPE, SV1_DECLARATION, toBytes, scriptCodeVarIntSize } from './basic-sv-1.4-beta.mjs'
 
 const READ_AS = { _ho: 'OUTPUTS_HASH', _v8: 'VALUE', _lock: 'LOCKTIME', _seq: 'SEQUENCE', _tick: 'TICK', TXID: 'TXID' }
 const same = (a, b) => a.op === b.op && JSON.stringify(a.data ? Array.from(a.data) : null) === JSON.stringify(b.data ? Array.from(b.data) : null)
 
 /** The frame basic-sv-1.4-beta.mjs writes, for mainnet or (thread) for a jetmora thread, or null:
- *  { layout: [{ width, bytes, value }], reads, start }. */
+ *  { layout: [{ width, bytes, value }], reads, sc (the script code kept whole for slices), start }. */
 function frameOf(chunks, thread = false) {
   let i = 0
   const head = []
@@ -655,6 +656,7 @@ function frameOf(chunks, thread = false) {
   }
   if (reads[0] !== '_ho' || reads[1] !== '_v8') return null
   if (!at([PN(reads.length), { op: B.OP_ROLL }, ...FRAME.PREIMAGE.scriptCode()])) return null
+  const sc = at([{ op: B.OP_DUP }])
   if (!(chunks[i]?.op === 1 && chunks[i].data)) return null
   i++
   if (!at([{ op: B.OP_SPLIT }])) return null
@@ -666,7 +668,7 @@ function frameOf(chunks, thread = false) {
     layout.push({ width: head[k].length, bytes: !num, value: head[k] })
   }
   if (!at([PN(0)])) return null
-  return { layout, reads, start: i }
+  return { layout, reads, sc, start: i }
 }
 
 // expressions, as basic-sv-beta.mjs's parser makes them
@@ -755,7 +757,11 @@ export function readCovenant(script, names = {}) {
   if (!frame) return { text: null, why: 'not a covenant basic-sv-1.4-beta.mjs compiles: its frame is not there' }
   const body = chunks.slice(frame.start)
   const fields = frame.layout.map((f, i) => ({ ...f, name: names.fields?.[i] ?? `f${i}` }))
-  const after = [...frame.reads.map(r => READ_AS[r]), 'PRE', ...fields.map(f => f.name), 'SUF', 'OUTS']
+  const after = [...frame.reads.map(r => READ_AS[r]), ...(frame.sc ? ['SCRIPTCODE'] : []), 'PRE', ...fields.map(f => f.name), 'SUF', 'OUTS']
+  // the script code's length, its varint first, and where each field's bytes start in it: after its push's length
+  const length = toBytes(all).length, scLength = scriptCodeVarIntSize(length) + length
+  const fieldAt = []
+  for (let at = scriptCodeVarIntSize(length) + (thread ? SV1_DECLARATION.length : 0) + 1, k = 0; k < fields.length; at += fields[k].width + 1, k++) fieldAt.push(at)
   const protect = ['spenderOutputs', ...after.filter(n => n !== 'OUTS')]
   const run = (unlock) => unbasic(body, { stack: [...unlock, 'spenderOutputs', ...after], protect: [...protect, ...unlock], marks: true })
 
@@ -810,18 +816,47 @@ export function readCovenant(script, names = {}) {
       && isCall(p[2], 'HASH160', 1) && sameBytes(p[3], [0x88, 0xac])) return { kind: 'pay', amount: p[0].a[0], key: p[2].a[0] }
     if (!isCall(e, 'CAT', 2) || !eqx(e.a[0], V('VALUE'))) return null
     const q = spine(e.a[1])
+    return byField(q) ?? sliced(q)
+  }
+  /** A field's value as an output writes it: its bytes, or a number in the field's width; and what it sets, if not itself. */
+  const written = (f, x, withs, sizes) => {
+    let v = x
+    if (!f.bytes) { if (!isCall(x, 'NUM2BIN', 2) || !sameBytes(x.a[1], [f.width])) return false; v = x.a[0] }
+    if (!eqx(v, V(f.name))) withs.push({ name: f.name, e: v })
+    if (f.bytes) sizes.push({ v, w: f.width })
+    return true
+  }
+  // THIS field by field: PRE, each field after its push's length, SUF
+  const byField = (q) => {
     if (q.length !== 2 * fields.length + 1 || !eqx(q[0], V('PRE')) || !eqx(q[q.length - 1], V('SUF'))) return null
     const withs = [], sizes = []
     for (let k = 0; k < fields.length; k++) {
-      const f = fields[k]
-      if (k > 0 && !sameBytes(q[2 * k], [f.width])) return null
-      const enc = q[2 * k + 1]
-      let v = enc
-      if (!f.bytes) { if (!isCall(enc, 'NUM2BIN', 2) || !sameBytes(enc.a[1], [f.width])) return null; v = enc.a[0] }
-      if (!eqx(v, V(f.name))) withs.push({ name: f.name, e: v })
-      if (f.bytes) sizes.push({ v, w: f.width })
+      if (k > 0 && !sameBytes(q[2 * k], [fields[k].width])) return null
+      if (!written(fields[k], q[2 * k + 1], withs, sizes)) return null
     }
     return { kind: 'this', withs, sizes }
+  }
+  // THIS from the script code's slices: its bytes up to each run of written fields, the run, and the rest
+  const SC = V('SCRIPTCODE')
+  const numOf = (x) => x?.t === 'num' && Number.isInteger(x.v) ? x.v : x?.t === 'bytes' ? readScriptNum(x.d) : null
+  const span = (x) => isCall(x, 'LEFT', 2) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null ? [0, numOf(x.a[1])]
+    : isCall(x, 'SUBSTR', 3) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null && numOf(x.a[2]) !== null ? [numOf(x.a[1]), numOf(x.a[1]) + numOf(x.a[2])]
+      : isCall(x, 'RIGHT', 2) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null ? [scLength - numOf(x.a[1]), scLength] : null
+  const sliced = (q) => {
+    if (!frame.sc) return null
+    if (q.length === 1 && eqx(q[0], SC)) return { kind: 'this', withs: [], sizes: [] }
+    const withs = [], sizes = []
+    let pos = 0
+    for (const x of q) {
+      const sp = span(x)
+      if (sp) { if (sp[0] !== pos) return null; pos = sp[1]; continue }
+      const op = fieldAt.indexOf(pos + 1)
+      if (op >= 0 && sameBytes(x, [fields[op].width])) { pos += 1; continue }
+      const k = fieldAt.indexOf(pos)
+      if (k < 0 || !written(fields[k], x, withs, sizes)) return null
+      pos += fields[k].width
+    }
+    return pos === scLength ? { kind: 'this', withs, sizes } : null
   }
   const sizeCheck = (s, w) => s.t === 'verify' && s.e.t === 'bin' && s.e.op === '=' && isCall(s.e.l, 'SIZE', 1) && eqx(s.e.r, { t: 'num', v: w })
   const raise = (list, acc) => {

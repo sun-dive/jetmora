@@ -5,13 +5,16 @@
 //   keys      the frame's: a·r = 1 (mod n), Q = a·G, r the x of G; the mainnet frame 85 bytes, a thread's 360
 //   corpus    every program in the corpus (grafverse-corpus), with and without VERSION SV 1: 1.3 beta's bytes and stack
 //             model, or the same refusal in the same words
-//   covenants the covenants 1.3 beta's test compiles, mainnet and thread: 1.3 beta's chunks but the frame, and the peel's
-//             first push where the shorter script's length is written in fewer bytes; 414 bytes fewer on mainnet, 139 on a
-//             thread; a mainnet covenant read back as 1.3 beta reads its own, a thread's compiled again to its bytes
-//   spends    the test covenant on BSV mainnet: each spend built for 1.3 beta and for 1.4 beta (its funding input's
-//             nSequence counted down until the digest fits), judged by both judges (tools/spend-sv.mjs, and
-//             basic/test/spend-sv.php under php -n): the same verdicts. A 1.4 beta spend whose digest does not fit, and
-//             one whose preimage is not its own though its digest fits, refused
+//   covenants the covenants 1.3 beta's test compiles, mainnet and thread: 1.3 beta's chunks before the frame. One whose
+//             outputs are all written field by field: 1.3 beta's chunks after it too, but the peel's first push where
+//             the shorter script's length is written in fewer bytes, and 414 bytes fewer on mainnet, 139 on a thread. One
+//             that keeps its script code for slices: at least that many fewer. A mainnet covenant read back as 1.3 beta
+//             reads its own, a thread's compiled again to its bytes
+//   spends    the test covenant and each of the others on BSV mainnet, spent as they should be and in ways they refuse:
+//             each spend built for 1.3 beta and for 1.4 beta (its funding input's nSequence counted down until the digest
+//             fits), judged by both judges (tools/spend-sv.mjs, and basic/test/spend-sv.php under php -n): the same
+//             verdicts. A 1.4 beta spend whose digest does not fit, and one whose preimage is not its own though its
+//             digest fits, refused
 //   frame     the mainnet frame alone on many spends: one whose digest fits taken, every other refused, and every
 //             signature it writes has a low S
 //   ticks     the test covenant on a thread, its ticks judged by both thread judges as 1.3 beta's test judges them
@@ -138,7 +141,7 @@ const ROUND = [
   ['DIM n%2\nINPUT a%1\nIF a = 1 THEN\n  OUTPUT 0 = THIS WITH n = 1\nELSE IF a = 2 THEN\n  OUTPUT 0 = THIS WITH n = 2\nELSE\n  OUTPUT 0 = THIS WITH n = 3\nEND IF\n', { n: 0 }, { fields: ['n'], inputs: ['a'] }],
   ['DIM b$32\nOUTPUT 0 = THIS WITH b = TXID\nOUTPUT 1 = THIS\n', { b: Array(32).fill(0) }, { fields: ['b'] }],
 ]
-/** true, or what differs: 1.3 beta's chunks with 1.4 beta's frame, and the peel's first push for each script's length */
+/** true, 'slices' for a covenant that keeps its script code, or what differs (above, covenants) */
 function frameSwapped(src, state, thread) {
   const s = (thread ? 'VERSION SV 1\n' : '') + src, scope = thread ? v14.THREAD_SCOPE : v14.COVENANT_SCOPE
   const a = v13.compileCovenant(s, { state }), b = v14.compileCovenant(s, { state })
@@ -147,8 +150,12 @@ function frameSwapped(src, state, thread) {
   if (i13 < 0 || i14 < 0) return 'a frame is not where it should be'
   if (i13 !== i14 || !a.ops.slice(0, i13).every((c, k) => sameChunk(c, b.ops[k]))) return 'the chunks before the frame differ'
   const x = a.ops.slice(i13 + f13.length), y = b.ops.slice(i14 + f14.length)
-  if (x.length !== y.length) return 'not as many chunks after the frame'
   const sc = v14.FRAME.PREIMAGE.scriptCode(), at = runAt(y, sc) + sc.length
+  const fewer = thread ? 139 : 414
+  if (y[at]?.op === v14.OP.OP_DUP && !y[at].data) {
+    return b.script.length <= a.script.length - fewer ? 'slices' : `${a.script.length} → ${b.script.length} bytes, not ${fewer} or more fewer`
+  }
+  if (x.length !== y.length) return 'not as many chunks after the frame'
   const offset = (len) => v14.scriptCodeVarIntSize(len) + (thread ? 5 : 0) + 1
   for (let k = 0; k < x.length; k++) {
     if (k === at) {
@@ -157,17 +164,17 @@ function frameSwapped(src, state, thread) {
     }
     if (!sameChunk(x[k], y[k])) return `chunk ${k} after the frame differs`
   }
-  const fewer = thread ? 139 : 414
   if (b.script.length !== a.script.length - fewer) return `${a.script.length} → ${b.script.length} bytes, not ${fewer} fewer`
   return true
 }
-let swapped = 0, readSame = 0, readBack = 0
+let swapped = 0, sliced = 0, readSame = 0, readBack = 0
 for (const [src, state, names] of ROUND) {
   const id = JSON.stringify(src.slice(0, 40))
   for (const thread of [false, true]) {
     const r = frameSwapped(src, state, thread)
-    check(r === true, `${id}${thread ? ', thread' : ''}: ${r}`)
+    check(r === true || r === 'slices', `${id}${thread ? ', thread' : ''}: ${r}`)
     if (r === true) swapped++
+    if (r === 'slices') sliced++
   }
   const b14 = v14.compileCovenant(src, { state }).script, b13 = v13.compileCovenant(src, { state }).script
   noNop(b14)
@@ -192,7 +199,7 @@ const p2pkh = (pub) => Uint8Array.from([0x76, 0xa9, 0x14, ...hash160(pub), 0x88,
 const u64 = (v) => { const o = []; let x = BigInt(v); for (let k = 0; k < 8; k++) { o.push(Number(x & 0xffn)); x >>= 8n } return o }
 const varint = (n) => n < 253 ? [n] : n < 0x10000 ? [0xfd, n & 0xff, n >> 8] : [0xfe, n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, n >>> 24]
 const outBytes = (o) => [...u64(o.value), ...varint(o.script.length), ...o.script]
-const THIS = (v, state) => ({ value: AMOUNT, script: Uint8Array.from(v.compileCovenant(SRC, { state }).script) })
+const THIS = (v, state, src = SRC) => ({ value: AMOUNT, script: Uint8Array.from(v.compileCovenant(src, { state }).script) })
 const PAY = (value, pub) => ({ value: BigInt(value), script: p2pkh(pub) })
 const change = PAY(900, HOLDER.pub)
 const SPENDS = [
@@ -211,7 +218,7 @@ const SPENDS = [
 const TRIES = 1000
 /** A spend for version v; for 1.4 beta its funding input's nSequence counted down until the digest is `fit` or not. */
 function spendOf(v, o, { fit = true, own = true } = {}) {
-  const cov = v.compileCovenant(SRC, { state: base }), lock = Uint8Array.from(cov.script)
+  const cov = v.compileCovenant(o.src ?? SRC, { state: o.state ?? base }), lock = Uint8Array.from(cov.script)
   const spender = o.spender ?? []
   const tx = { version: 2, locktime: o.locktime ?? 0, outputs: [...o.outs(v), ...spender],
     inputs: [{ txid: PREV, vout: 0, script: new Uint8Array(0), sequence: o.sequence ?? 0xfffffffe },
@@ -229,13 +236,36 @@ function spendOf(v, o, { fit = true, own = true } = {}) {
   }
   const pre = bip143Preimage(pushed, 0, lock, AMOUNT, 0x41), own_ = bip143Preimage(tx, 0, lock, AMOUNT, 0x41)
   const sig = o.signer ? [...nodeSign('sha256', sha256(own_), o.signer.priv), 0x41] : []
-  const unlocking = Uint8Array.from(v.toBytes(v.covenantUnlock(cov, { sig, inputs: { spend: o.spend, newHolder: NEW.pub },
+  const unlocking = Uint8Array.from(v.toBytes(v.covenantUnlock(cov, { sig, inputs: o.inputs ?? { spend: o.spend, newHolder: NEW.pub },
     spenderOutputs: spender.flatMap(outBytes), preimage: [...pre] })))
   tx.inputs[0].script = unlocking
   return { tx, lock, unlocking, tries }
 }
 const built = []
 for (const [what, want, o] of SPENDS) {
+  built.push({ what: `1.3 beta: ${what}`, want, ...spendOf(v13, o) })
+  built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
+}
+// the other covenants: each output's state is the covenant compiled with it, as a wallet writes it
+const [, R1, R2, R3, R4, R5] = ROUND.map((r) => r[0])
+const B2 = Array(33).fill(2), SIGNED = { src: R2, state: { k: HOLDER.pub, n: 9 }, signer: HOLDER, inputs: { x: NEW.pub } }
+const OTHERS = [
+  ['k = x', true, { src: R1, state: { k: B2 }, inputs: { x: NEW.pub }, outs: (v) => [THIS(v, { k: NEW.pub }, R1)] }],
+  ['k = x, k kept', false, { src: R1, state: { k: B2 }, inputs: { x: NEW.pub }, outs: (v) => [THIS(v, { k: B2 }, R1)] }],
+  ['signed by k, PAY n TO x, k = x', true, { ...SIGNED, outs: (v) => [PAY(9, NEW.pub), THIS(v, { k: NEW.pub, n: 9 }, R2)] }],
+  ['signed by k, PAY one short', false, { ...SIGNED, outs: (v) => [PAY(8, NEW.pub), THIS(v, { k: NEW.pub, n: 9 }, R2)] }],
+  ['signed by k, n changed', false, { ...SIGNED, outs: (v) => [PAY(9, NEW.pub), THIS(v, { k: NEW.pub, n: 8 }, R2)] }],
+  ['signed by a stranger', false, { ...SIGNED, signer: STRANGER, outs: (v) => [PAY(9, NEW.pub), THIS(v, { k: NEW.pub, n: 9 }, R2)] }],
+  ['at + 600, its lock time', true, { src: R3, state: { at: 1_800_000_000 }, locktime: 1_800_000_600, outs: (v) => [THIS(v, { at: 1_800_000_600 }, R3)] }],
+  ['at + 600, a lock time one short', false, { src: R3, state: { at: 1_800_000_000 }, locktime: 1_800_000_599, outs: (v) => [THIS(v, { at: 1_800_000_600 }, R3)] }],
+  ['n = 1 for a = 1', true, { src: R4, state: { n: 0 }, inputs: { a: 1 }, outs: (v) => [THIS(v, { n: 1 }, R4)] }],
+  ['n = 2 for a = 2', true, { src: R4, state: { n: 0 }, inputs: { a: 2 }, outs: (v) => [THIS(v, { n: 2 }, R4)] }],
+  ['n = 3 for a = 7', true, { src: R4, state: { n: 0 }, inputs: { a: 7 }, outs: (v) => [THIS(v, { n: 3 }, R4)] }],
+  ['n = 2 for a = 1', false, { src: R4, state: { n: 0 }, inputs: { a: 1 }, outs: (v) => [THIS(v, { n: 2 }, R4)] }],
+  ['b = TXID, then THIS', true, { src: R5, state: { b: ZERO32 }, outs: (v) => [THIS(v, { b: [...PREV] }, R5), THIS(v, { b: ZERO32 }, R5)] }],
+  ['b = TXID, then THIS with b changed', false, { src: R5, state: { b: ZERO32 }, outs: (v) => [THIS(v, { b: [...PREV] }, R5), THIS(v, { b: [...PREV] }, R5)] }],
+]
+for (const [what, want, o] of OTHERS) {
   built.push({ what: `1.3 beta: ${what}`, want, ...spendOf(v13, o) })
   built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
 }
@@ -373,7 +403,8 @@ for (const b of bad.slice(0, 20)) console.log('  ✗ ' + b)
 if (bad.length > 20) console.log(`  … ${bad.length - 20} more`)
 console.log(`\n${fail === 0 ? '✅' : '⚠'}  ${pass} passed, ${fail} failed   [basic-sv 1.4 beta: frames of 85 bytes (mainnet) and 360 (thread); ` +
   `${calls} corpus programs, ${corpusSame} compiled as 1.3 beta compiles them and ${refusedSame} refused in the same words, ` +
-  `${threadSame} with VERSION SV 1 the same; ${swapped} of ${ROUND.length * 2} covenants 1.3 beta's but the frame, ${readSame} read as ` +
+  `${threadSame} with VERSION SV 1 the same; of ${ROUND.length * 2} covenants ${swapped} 1.3 beta's but the frame and ${sliced} keeping ` +
+  `their script code for slices, ${readSame} read as ` +
   `1.3 beta reads its own, ${readBack} thread covenants compiled again from their reading; ${spendsRight} of ${built.length} mainnet ` +
   `spends judged as they should be by both judges, 1.4 beta's after ${(tries14 / built14).toFixed(1)} tries each; the frame alone ` +
   `on ${FRAMES} spends, ${fitting} fitting, every S low, and ${edgesRight} of ${EDGES.length} digests at the edges judged by digestFits and both judges alike; ${ticksRight} of ${TICKS.length} ticks judged as they should be by both judges]`)

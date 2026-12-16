@@ -16,6 +16,10 @@
  *       a thread      a tick's nSequence is its index and its lock time 0 (spec §3), so a writer may have nothing to
  *                     vary: z is read as a number, 1 added, and s written in DER as 1.3 beta writes it, 360 bytes, for
  *                     any digest (all but about one in 2^128, past n)
+ *   - OUTPUT n = THIS: the script code's own bytes up to each run of fields the output writes, the run, and the rest
+ *     (LEFT, SUBSTR and RIGHT of the script code, kept whole for them), where that looks fewer bytes than writing
+ *     every field, as 1.3 beta does. A covenant is built both ways, and the smaller kept. The script code's length is
+ *     in the script, so each is built until its length holds still
  *
  * 1.3 beta, as it began from 1.2 beta (basic-sv-1.2-beta.mjs): for every program 1.2 beta compiles it gives 1.2 beta's
  * bytes. What it adds is the target, chosen before compiling, by the program's own first line:
@@ -1327,12 +1331,22 @@ function namesIn(e, into = new Set()) {
  * The covenant's words written out as the 1.0 statements they stand for. Returns the statements and what the frame
  * must supply: the signature, the lock time and sequence (a thread's tick index), TXID.
  */
-function lowerCovenant(body, layout, target = 'mainnet') {
+/**
+ * Roughly the bytes an expression compiles to, for choosing between two ways to write the same output: a name is a
+ * PICK and its depth, a number or bytes their push, a word its opcode after what it takes.
+ */
+const roughCost = (e) => e.t === 'var' ? 2
+  : e.t === 'num' ? (Number.isInteger(e.v) && e.v >= -1 && e.v <= 16 ? 1 : snum(Math.round(e.v)).length + 1)
+  : e.t === 'bytes' ? (e.d.length === 1 && e.d[0] >= 1 && e.d[0] <= 16 ? 1 : e.d.length + 1)
+  : e.t === 'call' ? e.a.reduce((n, x) => n + roughCost(x), e.f === 'SIZE' ? 2 : 1)
+  : e.t === 'bin' ? roughCost(e.l) + roughCost(e.r) + 1 : e.t === 'neg' ? roughCost(e.e) + 2 : 2
+
+function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLength = 0) {
   const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v }), B = (d) => ({ t: 'bytes', d })
   const C = (f, ...a) => ({ t: 'call', f, a })
   const bin = (o, l, r) => ({ t: 'bin', op: o, l, r })
   const verify = (e) => ({ t: 'verify', e })
-  const need = { sig: false, lock: false, seq: false, tick: false, txid: false }
+  const need = { sig: false, lock: false, seq: false, tick: false, txid: false, sc: false }
   const thread = target === 'thread'
   const fields = new Map(layout.map(f => [f.name, f]))
 
@@ -1354,19 +1368,45 @@ function lowerCovenant(body, layout, target = 'mainnet') {
     : s.t === 'output' ? (s.kind === 'pay' ? [s.amount, s.key] : s.withs.map(x => x.e))
     : s.t === 'signed' ? [s.key] : s.t === 'notbefore' ? [s.e] : []
 
+  // where each field's bytes start in the script code (its varint first): after its push's one-byte length
+  const fieldAt = []
+  for (let at = fieldOffset, i = 0; i < layout.length; at += layout[i].width + 1, i++) fieldAt.push(at)
+
+  /**
+   * This script, the fields an output writes put in: one it sets, or one the program assigns, written as it stands.
+   * Written the cheaper of two ways: field by field (PRE, each field after its push's length, SUF), or the script
+   * code's own bytes up to each run of written fields, the run, and the rest (LEFT, SUBSTR and RIGHT of _sc).
+   */
   const thisScript = (withs, out) => {
     for (const x of withs) {
       if (!fields.has(x.name)) throw new Error(`BASIC: THIS WITH ${x.name}: ${x.name} is not one of the DIM fields`)
     }
-    let e = V('PRE')
+    const value = layout.map((f) => withs.find(y => y.name === f.name)?.e ?? (assigned.has(f.name) ? V(f.name) : null))
+    layout.forEach((f, i) => { if (f.bytes && value[i]) out.push(verify(bin('=', C('SIZE', value[i]), N(f.width)))) })
+    const enc = (i, v) => layout[i].bytes ? v : C('NUM2BIN', v, N(layout[i].width))
+    let byField = V('PRE')
     layout.forEach((f, i) => {
-      if (i > 0) e = C('CAT', e, B([f.width]))
-      const x = withs.find(y => y.name === f.name)
-      const v = x ? x.e : V(f.name)
-      if (f.bytes && (x || assigned.has(f.name))) out.push(verify(bin('=', C('SIZE', v), N(f.width))))
-      e = C('CAT', e, f.bytes ? v : C('NUM2BIN', v, N(f.width)))
+      if (i > 0) byField = C('CAT', byField, B([f.width]))
+      byField = C('CAT', byField, enc(i, value[i] ?? V(f.name)))
     })
-    return C('CAT', e, V('SUF'))
+    byField = C('CAT', byField, V('SUF'))
+    if (!scLength) return byField
+    const slice = (from, to) => from === 0 ? C('LEFT', V('_sc'), N(to))
+      : to === scLength ? C('RIGHT', V('_sc'), N(scLength - from)) : C('SUBSTR', V('_sc'), N(from), N(to - from))
+    let bySlices = null, pos = 0
+    const put = (x) => { bySlices = bySlices ? C('CAT', bySlices, x) : x }
+    for (let i = 0; i < layout.length; i++) {
+      if (!value[i]) continue
+      if (fieldAt[i] > pos) put(slice(pos, fieldAt[i]))
+      put(enc(i, value[i]))
+      while (i + 1 < layout.length && value[i + 1]) { i++; put(B([layout[i].width])); put(enc(i, value[i])) }
+      pos = fieldAt[i] + layout[i].width
+    }
+    if (!bySlices) bySlices = V('_sc')
+    else if (pos < scLength) put(slice(pos, scLength))
+    if (roughCost(bySlices) >= roughCost(byField)) return byField
+    need.sc = true
+    return bySlices
   }
 
   /** `count`: the outputs stated so far on this path, or null after an IF whose arms stated different numbers. */
@@ -1435,7 +1475,7 @@ function peelInto(a, layout, fieldOffset) {
   a.rename('SUF')
 }
 
-function covenantOps(prog, env, fieldOffset, target = 'mainnet') {
+function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0) {
   const layout = [], inputs = [], body = []
   let running = false
   for (const s of prog) {
@@ -1453,7 +1493,7 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet') {
     if (taken.has(x.name)) throw new Error(`BASIC: ${x.name} is ${['PRE', 'SUF', 'TXID'].includes(x.name) ? 'the covenant\'s own' : 'named twice'}`)
     taken.add(x.name)
   }
-  const low = lowerCovenant(body, layout, target)
+  const low = lowerCovenant(body, layout, target, fieldOffset, scLength)
 
   const names = [...(low.need.sig ? ['_sig'] : []), ...inputs.map(i => i.name), '_spender', '_pre']
   const a = new Asm(names)
@@ -1469,6 +1509,8 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet') {
   if (low.need.txid) read('TXID')
   if (a.depth('_pre') !== 0) a.roll('_pre')
   a.ops.push(...PREIMAGE.scriptCode()); a.rename('scriptCode')
+  // the script code kept whole, below the copy the peel takes apart, where an output is written from its slices
+  if (low.need.sc) { a.o(OP.OP_DUP, 0, ['scriptCode']); a.st[a.st.length - 2] = '_sc' }
   peelInto(a, layout, fieldOffset)
 
   const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v })
@@ -1495,16 +1537,25 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet') {
  * env: { state: { field: value } for this instance, consts?, maxOps? }
  * → { ops, script (bytes), layout, inputs, signed, assigned, unrolled, target }. The first field's data starts one
  * byte into the script, after the varint BIP143 puts in front of the script code, and on a thread after the lock's
- * declaration too, so the script is built once to learn its length and then again.
+ * declaration too; and an output written from the script code's slices holds its length: so the script is built until
+ * its length holds still, starting from a length past any covenant's. It is built with every output written field by
+ * field, and with slices where they look shorter, and the shorter kept (the field-by-field one when they are alike).
  */
 export function compileCovenant(src, env = {}) {
   const { prog, target } = parseSource(src, true)
   const head = target === 'thread' ? SV1_DECLARATION.length : 0
-  const probe = toBytes(covenantOps(prog, env, head + 1, target).ops).length
-  const c = covenantOps(prog, env, scriptCodeVarIntSize(probe) + head + 1, target)
-  const script = toBytes(c.ops)
-  if (script.length !== probe) throw new Error('BASIC: the covenant changed length between its two builds')
-  return { ...c, script }
+  const build = (slices) => {
+    let len = 0x10000
+    for (let builds = 1; ; builds++) {
+      const c = covenantOps(prog, env, scriptCodeVarIntSize(len) + head + 1, target, slices ? scriptCodeVarIntSize(len) + len : 0)
+      const script = toBytes(c.ops)
+      if (script.length === len) return { ...c, script }
+      if (builds === 8) throw new Error('BASIC: the covenant\'s length did not hold still in 8 builds')
+      len = script.length
+    }
+  }
+  const whole = build(false), sliced = build(true)
+  return sliced.script.length < whole.script.length ? sliced : whole
 }
 
 /**
