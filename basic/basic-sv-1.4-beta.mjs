@@ -16,10 +16,13 @@
  *       a thread      a tick's nSequence is its index and its lock time 0 (spec §3), so a writer may have nothing to
  *                     vary: z is read as a number, 1 added, and s written in DER as 1.3 beta writes it, 360 bytes, for
  *                     any digest (all but about one in 2^128, past n)
- *   - OUTPUT n = THIS: the script code's own bytes up to each run of fields the output writes, the run, and the rest
- *     (LEFT, SUBSTR and RIGHT of the script code, kept whole for them), where that looks fewer bytes than writing
- *     every field, as 1.3 beta does. A covenant is built both ways, and the smaller kept. The script code's length is
- *     in the script, so each is built until its length holds still
+ *   - the DIM fields stay where the script pushes them, each its own slot, no longer dropped and cut back out of the
+ *     script code. A % field is then its width's bytes: a number in any form, which a version 2 spend's words read as
+ *     that number; where a word reads its bytes, BIN2NUM gives it the number's own form, so a program means what it did
+ *   - OUTPUT n = THIS: the script code (LEFT, SUBSTR and RIGHT of it), the fields the output writes put in, and each
+ *     other run of it taken from the script code or written field by field, whichever looks fewer bytes. The script
+ *     code's length is in the script, so a covenant is built until its length holds still. It is built three ways, the
+ *     smallest kept: each run as it looks cheapest, every run it can from the script code, or every field written
  *
  * 1.3 beta, as it began from 1.2 beta (basic-sv-1.2-beta.mjs): for every program 1.2 beta compiles it gives 1.2 beta's
  * bytes. What it adds is the target, chosen before compiling, by the program's own first line:
@@ -1341,7 +1344,57 @@ const roughCost = (e) => e.t === 'var' ? 2
   : e.t === 'call' ? e.a.reduce((n, x) => n + roughCost(x), e.f === 'SIZE' ? 2 : 1)
   : e.t === 'bin' ? roughCost(e.l) + roughCost(e.r) + 1 : e.t === 'neg' ? roughCost(e.e) + 2 : 2
 
-function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLength = 0) {
+/** Words whose arguments are all numbers; BIN2NUM takes either; the rest read bytes (NUM2BIN's two are numbers). */
+const READS_NUMBERS = new Set(['ABS', 'NOT', 'NEGATE', 'ISTRUE', 'MIN', 'MAX', 'MOD', 'WITHIN', 'LSHIFTNUM', 'RSHIFTNUM', 'FMUL', 'FDIV', 'PICK', 'NUM2BIN'])
+/**
+ * A covenant's statements, each expression in them seen with how what it gives is read: 'number', 'bytes', or
+ * 'either' (as true or false, or by BIN2NUM). `f(e, as)` gives what stands in e's place, or undefined to go on inside
+ * it; `withAs(field)`, how THIS WITH reads the value it puts in a field. The reader shares it, so the two agree.
+ */
+export function mapReadings(body, withAs, f) {
+  const fix = (e, as) => {
+    if (!e || typeof e !== 'object') return e
+    const r = f(e, as)
+    if (r !== undefined) return r
+    if (e.t === 'bin') return { ...e, l: fix(e.l, 'number'), r: fix(e.r, 'number') }
+    if (e.t === 'neg') return { ...e, e: fix(e.e, 'number') }
+    if (e.t === 'multisig') return { ...e, sigs: e.sigs.map(x => fix(x, 'bytes')), keys: e.keys.map(x => fix(x, 'bytes')) }
+    if (e.t !== 'call') return e
+    const as2 = READS_NUMBERS.has(e.f) ? ['number'] : e.f === 'BIN2NUM' ? ['either']
+      : e.f === 'LEFT' || e.f === 'RIGHT' || e.f === 'LSHIFT' || e.f === 'RSHIFT' ? ['bytes', 'number']
+        : e.f === 'SUBSTR' ? ['bytes', 'number', 'number'] : ['bytes']
+    return { ...e, a: e.a.map((x, i) => fix(x, as2[Math.min(i, as2.length - 1)])) }
+  }
+  const stmt = (s) => {
+    switch (s.t) {
+      case 'let': return { ...s, e: fix(s.e, 'bytes') }
+      case 'verify': return { ...s, e: fix(s.e, 'either') }
+      case 'if': return { ...s, cond: fix(s.cond, 'either'), then: s.then.map(stmt), else: s.else.map(stmt) }
+      case 'for': return { ...s, body: s.body.map(stmt) }
+      case 'split': return { ...s, of: fix(s.of, 'bytes'), at: fix(s.at, 'number') }
+      case 'output': return s.kind === 'pay' ? { ...s, amount: fix(s.amount, 'number'), key: fix(s.key, 'bytes') }
+        : { ...s, withs: s.withs.map(w => ({ ...w, e: fix(w.e, withAs(w.name)) })) }
+      case 'signed': return { ...s, key: fix(s.key, 'bytes') }
+      case 'notbefore': return { ...s, e: fix(s.e, 'number') }
+      case 'push': return { ...s, e: fix(s.e, 'bytes') }
+      default: return s
+    }
+  }
+  return body.map(stmt)
+}
+
+/**
+ * A covenant's program with each % field read where it is pushed: a number in any form, which every word that reads a
+ * number takes. Where a word reads a % field's bytes (CAT, SAMEBYTES, a hash, …), or a name keeps it, BIN2NUM gives it
+ * the number's own form, as the field was read before 1.4 beta. `numeric`: the % fields' names.
+ */
+function rawFieldsRead(body, numeric) {
+  return mapReadings(body, (name) => numeric.has(name) ? 'number' : 'bytes',
+    (e, as) => e.t === 'var' && numeric.has(e.v) && as === 'bytes' ? { t: 'call', f: 'BIN2NUM', a: [e] } : undefined)
+}
+
+/** The covenant's words written out (`mode`, how THIS writes the script code's runs: 'best', 'slices' or 'fields'). */
+function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLength = 0, mode = 'best') {
   const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v }), B = (d) => ({ t: 'bytes', d })
   const C = (f, ...a) => ({ t: 'call', f, a })
   const bin = (o, l, r) => ({ t: 'bin', op: o, l, r })
@@ -1374,39 +1427,44 @@ function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLeng
 
   /**
    * This script, the fields an output writes put in: one it sets, or one the program assigns, written as it stands.
-   * Written the cheaper of two ways: field by field (PRE, each field after its push's length, SUF), or the script
-   * code's own bytes up to each run of written fields, the run, and the rest (LEFT, SUBSTR and RIGHT of _sc).
+   * The script code (_sc, its varint first) in units: what is before the first field's push length, each field's push
+   * length and its bytes, what is after the last field. A run of units comes from the script code (LEFT, SUBSTR,
+   * RIGHT), or each unit is written: a push length as itself, a field this output writes as its new value, one it does
+   * not as it stands, where it was pushed. A field it writes is always written; of the rest, the runs cost least as
+   * `mode` says: 'best' as it looks cheapest, 'slices' every run it can from the script code, 'fields' every field.
    */
   const thisScript = (withs, out) => {
     for (const x of withs) {
       if (!fields.has(x.name)) throw new Error(`BASIC: THIS WITH ${x.name}: ${x.name} is not one of the DIM fields`)
     }
+    need.sc = true
     const value = layout.map((f) => withs.find(y => y.name === f.name)?.e ?? (assigned.has(f.name) ? V(f.name) : null))
     layout.forEach((f, i) => { if (f.bytes && value[i]) out.push(verify(bin('=', C('SIZE', value[i]), N(f.width)))) })
-    const enc = (i, v) => layout[i].bytes ? v : C('NUM2BIN', v, N(layout[i].width))
-    let byField = V('PRE')
+    const units = [{ from: 0, to: fieldAt[0] - 1, put: null, data: false }]
     layout.forEach((f, i) => {
-      if (i > 0) byField = C('CAT', byField, B([f.width]))
-      byField = C('CAT', byField, enc(i, value[i] ?? V(f.name)))
+      units.push({ from: fieldAt[i] - 1, to: fieldAt[i], put: B([f.width]), data: false })
+      units.push({ from: fieldAt[i], to: fieldAt[i] + f.width, data: true, written: !!value[i],
+        put: !value[i] ? V(f.name) : f.bytes ? value[i] : C('NUM2BIN', value[i], N(f.width)) })
     })
-    byField = C('CAT', byField, V('SUF'))
-    if (!scLength) return byField
-    const slice = (from, to) => from === 0 ? C('LEFT', V('_sc'), N(to))
+    units.push({ from: units[units.length - 1].to, to: scLength, put: null, data: false })
+    const slice = (from, to) => from === 0 && to === scLength ? V('_sc') : from === 0 ? C('LEFT', V('_sc'), N(to))
       : to === scLength ? C('RIGHT', V('_sc'), N(scLength - from)) : C('SUBSTR', V('_sc'), N(from), N(to - from))
-    let bySlices = null, pos = 0
-    const put = (x) => { bySlices = bySlices ? C('CAT', bySlices, x) : x }
-    for (let i = 0; i < layout.length; i++) {
-      if (!value[i]) continue
-      if (fieldAt[i] > pos) put(slice(pos, fieldAt[i]))
-      put(enc(i, value[i]))
-      while (i + 1 < layout.length && value[i + 1]) { i++; put(B([layout[i].width])); put(enc(i, value[i])) }
-      pos = fieldAt[i] + layout[i].width
+    const sliceable = (u) => !u.written && !(mode === 'fields' && u.data)
+    const writable = (u) => u.put !== null && (u.written || mode !== 'slices' || !u.data)
+    // the fewest bytes to write units 0 … j-1, and how
+    const cost = [0], how = [null]
+    for (let j = 0; j < units.length; j++) {
+      if (cost[j] === undefined) continue
+      const at = (k, c, h) => { if (cost[k] === undefined || c < cost[k]) { cost[k] = c; how[k] = h } }
+      if (writable(units[j])) at(j + 1, cost[j] + roughCost(units[j].put) + 1, { from: j, put: units[j].put })
+      for (let k = j; k < units.length && sliceable(units[k]); k++) {
+        const x = slice(units[j].from, units[k].to)
+        at(k + 1, cost[j] + roughCost(x) + 1, { from: j, put: x })
+      }
     }
-    if (!bySlices) bySlices = V('_sc')
-    else if (pos < scLength) put(slice(pos, scLength))
-    if (roughCost(bySlices) >= roughCost(byField)) return byField
-    need.sc = true
-    return bySlices
+    const pieces = []
+    for (let k = units.length; k > 0; k = how[k].from) pieces.unshift(how[k].put)
+    return pieces.reduce((e, x) => e ? C('CAT', e, x) : x, null)
   }
 
   /** `count`: the outputs stated so far on this path, or null after an IF whose arms stated different numbers. */
@@ -1458,24 +1516,18 @@ function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLeng
   return { body: walk(body, 0, false).out, need }
 }
 
-/** The peel: the script code, split into PRE, each field (a % field as a number) and SUF. */
-function peelInto(a, layout, fieldOffset) {
-  a.num(fieldOffset)
-  a.o(OP.OP_SPLIT, 2, ['PRE', '_rest'])
-  layout.forEach((f, i) => {
-    if (i > 0) { a.o(OP.OP_1, 0, ['_1']); a.o(OP.OP_SPLIT, 2, ['_pfx', '_rest']); a.raw(op(OP.OP_NIP), 0, []); a.st.splice(a.st.length - 2, 1) }
-    a.num(f.width)
-    a.o(OP.OP_SPLIT, 2, [f.name, '_rest'])
-    if (!f.bytes) {
-      a.raw(op(OP.OP_SWAP), 0, []); [a.st[a.st.length - 1], a.st[a.st.length - 2]] = [a.st[a.st.length - 2], a.st[a.st.length - 1]]
-      a.o(OP.OP_BIN2NUM, 1, [f.name])
-      a.raw(op(OP.OP_SWAP), 0, []); [a.st[a.st.length - 1], a.st[a.st.length - 2]] = [a.st[a.st.length - 2], a.st[a.st.length - 1]]
-    }
-  })
-  a.rename('SUF')
+/** A slot brought to the top as the frame writes it: SWAP, ROT, or its depth and ROLL. */
+function bringUp(a, name) {
+  const d = a.depth(name)
+  if (d === 0) return
+  if (d === 1) a.raw(op(OP.OP_SWAP))
+  else if (d === 2) a.raw(op(OP.OP_ROT))
+  else { a.raw(d <= 16 ? op(OP.OP_1 + d - 1) : PN(d), 0, ['_d']); a.raw(op(OP.OP_ROLL), 1, []) }
+  a.st.splice(a.st.lastIndexOf(name), 1)
+  a.st.push(name)
 }
 
-function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0) {
+function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, mode = 'best') {
   const layout = [], inputs = [], body = []
   let running = false
   for (const s of prog) {
@@ -1493,13 +1545,14 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0) {
     if (taken.has(x.name)) throw new Error(`BASIC: ${x.name} is ${['PRE', 'SUF', 'TXID'].includes(x.name) ? 'the covenant\'s own' : 'named twice'}`)
     taken.add(x.name)
   }
-  const low = lowerCovenant(body, layout, target, fieldOffset, scLength)
+  const low = lowerCovenant(rawFieldsRead(body, new Set(layout.filter(f => !f.bytes).map(f => f.name))), layout, target,
+    fieldOffset, scLength, mode)
 
   const names = [...(low.need.sig ? ['_sig'] : []), ...inputs.map(i => i.name), '_spender', '_pre']
   const a = new Asm(names)
-  for (const c of stateChunks(layout, env.state ?? {})) a.raw(c, 0, ['_field'])
-  while (a.st[a.st.length - 1] === '_field' && a.st[a.st.length - 2] === '_field') a.o(OP.OP_2DROP, 2, [])
-  if (a.st[a.st.length - 1] === '_field') a.o(OP.OP_DROP, 1, [])
+  // the fields, pushed at the head of the script: each stays where it is pushed, the field itself
+  stateChunks(layout, env.state ?? {}).forEach((c, i) => a.raw(c, 0, [layout[i].name]))
+  bringUp(a, '_pre')
   a.ops.push(...pushTxVerifyOps(target === 'thread' ? THREAD_SCOPE : COVENANT_SCOPE))
   const read = (name) => { a.pick('_pre', name); a.ops.push(...PREIMAGE[name]()) }
   read('_ho'); read('_v8')
@@ -1507,11 +1560,11 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0) {
   if (low.need.seq) read('_seq')
   if (low.need.tick) read('_tick')
   if (low.need.txid) read('TXID')
-  if (a.depth('_pre') !== 0) a.roll('_pre')
-  a.ops.push(...PREIMAGE.scriptCode()); a.rename('scriptCode')
-  // the script code kept whole, below the copy the peel takes apart, where an output is written from its slices
-  if (low.need.sc) { a.o(OP.OP_DUP, 0, ['scriptCode']); a.st[a.st.length - 2] = '_sc' }
-  peelInto(a, layout, fieldOffset)
+  // the script code, for an output written as this script; otherwise the preimage is left where it is
+  if (low.need.sc) {
+    if (a.depth('_pre') !== 0) a.roll('_pre')
+    a.ops.push(...PREIMAGE.scriptCode()); a.rename('_sc')
+  }
 
   const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v })
   const C = (f, ...x) => ({ t: 'call', f, a: x })
@@ -1538,24 +1591,24 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0) {
  * → { ops, script (bytes), layout, inputs, signed, assigned, unrolled, target }. The first field's data starts one
  * byte into the script, after the varint BIP143 puts in front of the script code, and on a thread after the lock's
  * declaration too; and an output written from the script code's slices holds its length: so the script is built until
- * its length holds still, starting from a length past any covenant's. It is built with every output written field by
- * field, and with slices where they look shorter, and the shorter kept (the field-by-field one when they are alike).
+ * its length holds still, starting from a length past any covenant's. It is built three ways, THIS writing the script
+ * code's runs as they look cheapest, every run it can from the script code, or every field, and the smallest kept (the
+ * first of those when they are alike).
  */
 export function compileCovenant(src, env = {}) {
   const { prog, target } = parseSource(src, true)
   const head = target === 'thread' ? SV1_DECLARATION.length : 0
-  const build = (slices) => {
+  const build = (mode) => {
     let len = 0x10000
     for (let builds = 1; ; builds++) {
-      const c = covenantOps(prog, env, scriptCodeVarIntSize(len) + head + 1, target, slices ? scriptCodeVarIntSize(len) + len : 0)
+      const c = covenantOps(prog, env, scriptCodeVarIntSize(len) + head + 1, target, scriptCodeVarIntSize(len) + len, mode)
       const script = toBytes(c.ops)
       if (script.length === len) return { ...c, script }
       if (builds === 8) throw new Error('BASIC: the covenant\'s length did not hold still in 8 builds')
       len = script.length
     }
   }
-  const whole = build(false), sliced = build(true)
-  return sliced.script.length < whole.script.length ? sliced : whole
+  return ['best', 'slices', 'fields'].map(build).reduce((x, y) => y.script.length < x.script.length ? y : x)
 }
 
 /**

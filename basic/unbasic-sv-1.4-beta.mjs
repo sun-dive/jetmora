@@ -4,8 +4,10 @@
  *
  * A beta beside unbasic-sv-1.3-beta.mjs, which is never edited: it began as that file's copy, and every script 1.3 beta
  * reads, 1.4 beta reads the same (test/unbasic-sv-1.4-beta.mjs replays the corpus). What it changes is the covenant
- * `readCovenant` reads back with its words: one basic-sv-1.4-beta.mjs compiles, its frame that compiler's, and an
- * OUTPUT n = THIS written from slices of the script code (LEFT, SUBSTR, RIGHT) as well as field by field.
+ * `readCovenant` reads back with its words: one basic-sv-1.4-beta.mjs compiles, its frame that compiler's, its fields
+ * left where the script pushes them, and OUTPUT n = THIS from the script code's slices (LEFT, SUBSTR, RIGHT) and fields.
+ * A field's kind, % or $, is how an output writes it (NUM2BIN to its width, or bytes whose width is checked); else how
+ * the program reads it: as bytes, $; as a number, or by the BIN2NUM the compiler gives a % field read as bytes, %.
  *
  * 1.3 beta, as it began from 1.2 beta (unbasic-sv-1.2-beta.mjs): every script 1.2 beta reads, 1.3 beta reads the same.
  * What it adds is what
@@ -630,13 +632,13 @@ export function unbasicListing(chunks, opts = {}) {
 // each word's written-out form raised back to the word. Where a form is not recognised it stays as the BASIC it reads
 // as, so nothing is hidden.
 
-import { FRAME, parseBasic, PN, snum, OP as B, COVENANT_SCOPE, THREAD_SCOPE, SV1_DECLARATION, toBytes, scriptCodeVarIntSize } from './basic-sv-1.4-beta.mjs'
+import { FRAME, parseBasic, PN, snum, OP as B, COVENANT_SCOPE, THREAD_SCOPE, SV1_DECLARATION, toBytes, scriptCodeVarIntSize, mapReadings } from './basic-sv-1.4-beta.mjs'
 
 const READ_AS = { _ho: 'OUTPUTS_HASH', _v8: 'VALUE', _lock: 'LOCKTIME', _seq: 'SEQUENCE', _tick: 'TICK', TXID: 'TXID' }
 const same = (a, b) => a.op === b.op && JSON.stringify(a.data ? Array.from(a.data) : null) === JSON.stringify(b.data ? Array.from(b.data) : null)
 
 /** The frame basic-sv-1.4-beta.mjs writes, for mainnet or (thread) for a jetmora thread, or null:
- *  { layout: [{ width, bytes, value }], reads, sc (the script code kept whole for slices), start }. */
+ *  { layout: [{ width, value }], reads, sc (the script code taken, for THIS), start }. */
 function frameOf(chunks, thread = false) {
   let i = 0
   const head = []
@@ -647,28 +649,19 @@ function frameOf(chunks, thread = false) {
     i += seq.length
     return true
   }
-  for (let k = 0; k < Math.floor(head.length / 2); k++) if (!at([{ op: B.OP_2DROP }])) return null
-  if (head.length % 2 && !at([{ op: B.OP_DROP }])) return null
+  // the fields stay where they are pushed; the preimage comes up from under them: SWAP, ROT, or the depth and ROLL
+  const n = head.length
+  if (!at(n === 1 ? [{ op: B.OP_SWAP }] : n === 2 ? [{ op: B.OP_ROT }] : [n <= 16 ? { op: B.OP_1 + n - 1 } : PN(n), { op: B.OP_ROLL }])) return null
   if (!at(FRAME.pushTxVerifyOps(thread ? THREAD_SCOPE : COVENANT_SCOPE))) return null
   const reads = []
   for (const name of thread ? ['_ho', '_v8', '_tick', 'TXID'] : ['_ho', '_v8', '_lock', '_seq', 'TXID']) {
     if (at([PN(reads.length), { op: B.OP_PICK }, ...FRAME.PREIMAGE[name]()])) reads.push(name)
   }
   if (reads[0] !== '_ho' || reads[1] !== '_v8') return null
-  if (!at([PN(reads.length), { op: B.OP_ROLL }, ...FRAME.PREIMAGE.scriptCode()])) return null
-  const sc = at([{ op: B.OP_DUP }])
-  if (!(chunks[i]?.op === 1 && chunks[i].data)) return null
-  i++
-  if (!at([{ op: B.OP_SPLIT }])) return null
-  const layout = []
-  for (let k = 0; k < head.length; k++) {
-    if (k > 0 && !at([{ op: B.OP_1 }, { op: B.OP_SPLIT }, { op: B.OP_NIP }])) return null
-    if (!at([PN(head[k].length), { op: B.OP_SPLIT }])) return null
-    const num = at([{ op: B.OP_SWAP }, { op: B.OP_BIN2NUM }, { op: B.OP_SWAP }])
-    layout.push({ width: head[k].length, bytes: !num, value: head[k] })
-  }
+  // the script code, when an output is this script
+  const sc = at([PN(reads.length), { op: B.OP_ROLL }, ...FRAME.PREIMAGE.scriptCode()])
   if (!at([PN(0)])) return null
-  return { layout, reads, sc, start: i }
+  return { layout: head.map(d => ({ width: d.length, value: d })), reads, sc, start: i }
 }
 
 // expressions, as basic-sv-beta.mjs's parser makes them
@@ -756,8 +749,10 @@ export function readCovenant(script, names = {}) {
   const frame = frameOf(chunks, thread)
   if (!frame) return { text: null, why: 'not a covenant basic-sv-1.4-beta.mjs compiles: its frame is not there' }
   const body = chunks.slice(frame.start)
-  const fields = frame.layout.map((f, i) => ({ ...f, name: names.fields?.[i] ?? `f${i}` }))
-  const after = [...frame.reads.map(r => READ_AS[r]), ...(frame.sc ? ['SCRIPTCODE'] : []), 'PRE', ...fields.map(f => f.name), 'SUF', 'OUTS']
+  // each field $ until the program shows it a number
+  const fields = frame.layout.map((f, i) => ({ ...f, bytes: true, name: names.fields?.[i] ?? `f${i}` }))
+  const after = [...fields.map(f => f.name), ...(frame.sc ? [] : ['PREIMAGE']), ...frame.reads.map(r => READ_AS[r]),
+    ...(frame.sc ? ['SCRIPTCODE'] : []), 'OUTS']
   // the script code's length, its varint first, and where each field's bytes start in it: after its push's length
   const length = toBytes(all).length, scLength = scriptCodeVarIntSize(length) + length
   const fieldAt = []
@@ -774,8 +769,9 @@ export function readCovenant(script, names = {}) {
   const inputNames = Array.from({ length: n - (signed ? 1 : 0) }, (_, i) => names.inputs?.[i] ?? `in${i + (signed ? 1 : 0)}`)
   const unlock = [...(signed ? ['SIGNATURE'] : []), ...inputNames]
   r = run(unlock)
-  const state = Object.fromEntries(fields.map(f => [f.name, f.bytes ? Array.from(f.value) : readScriptNum(Array.from(f.value))]))
-  const out = { layout: fields.map(({ name, width, bytes }) => ({ name, width, bytes })), signed, state, raw: r.lines, warnings: r.warnings }
+  const outOf = () => ({ layout: fields.map(({ name, width, bytes }) => ({ name, width, bytes })), signed, raw: r.lines, warnings: r.warnings,
+    state: Object.fromEntries(fields.map(f => [f.name, f.bytes ? Array.from(f.value) : readScriptNum(Array.from(f.value))])) })
+  const out = outOf()
   if (r.listedFrom !== undefined) return { ...out, text: null, inputs: inputNames, listedFrom: r.listedFrom, why: 'the program does not read as BASIC to its end' }
 
   let ss
@@ -810,42 +806,24 @@ export function readCovenant(script, names = {}) {
   // OUTPUT: what the outputs value is made of, on each path
   // PAY's lock: pay-to-key-hash with its length, and on a thread the lock's declaration first
   const payHead = thread ? [0x1e, ...SV1_DECLARATION, 0x76, 0xa9, 0x14] : [0x19, 0x76, 0xa9, 0x14]
-  const item = (e) => {
+  const item = (e, keep) => {
     const p = spine(e)
     if (p.length === 4 && isCall(p[0], 'NUM2BIN', 2) && sameBytes(p[0].a[1], [8]) && sameBytes(p[1], payHead)
       && isCall(p[2], 'HASH160', 1) && sameBytes(p[3], [0x88, 0xac])) return { kind: 'pay', amount: p[0].a[0], key: p[2].a[0] }
     if (!isCall(e, 'CAT', 2) || !eqx(e.a[0], V('VALUE'))) return null
-    const q = spine(e.a[1])
-    return byField(q) ?? sliced(q)
+    return sliced(spine(e.a[1]), keep)
   }
-  /** A field's value as an output writes it: its bytes, or a number in the field's width; and what it sets, if not itself. */
-  const written = (f, x, withs, sizes) => {
-    let v = x
-    if (!f.bytes) { if (!isCall(x, 'NUM2BIN', 2) || !sameBytes(x.a[1], [f.width])) return false; v = x.a[0] }
-    if (!eqx(v, V(f.name))) withs.push({ name: f.name, e: v })
-    if (f.bytes) sizes.push({ v, w: f.width })
-    return true
-  }
-  // THIS field by field: PRE, each field after its push's length, SUF
-  const byField = (q) => {
-    if (q.length !== 2 * fields.length + 1 || !eqx(q[0], V('PRE')) || !eqx(q[q.length - 1], V('SUF'))) return null
-    const withs = [], sizes = []
-    for (let k = 0; k < fields.length; k++) {
-      if (k > 0 && !sameBytes(q[2 * k], [fields[k].width])) return null
-      if (!written(fields[k], q[2 * k + 1], withs, sizes)) return null
-    }
-    return { kind: 'this', withs, sizes }
-  }
-  // THIS from the script code's slices: its bytes up to each run of written fields, the run, and the rest
+  // a field's kind as the outputs write it: 'number' (NUM2BIN to its width) or 'bytes' (its width checked)
+  const written = new Map()
+  // THIS: the script code's slices, each push length, and each field, as it stands where it was pushed or written anew
   const SC = V('SCRIPTCODE')
   const numOf = (x) => x?.t === 'num' && Number.isInteger(x.v) ? x.v : x?.t === 'bytes' ? readScriptNum(x.d) : null
-  const span = (x) => isCall(x, 'LEFT', 2) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null ? [0, numOf(x.a[1])]
+  const span = (x) => eqx(x, SC) ? [0, scLength] : isCall(x, 'LEFT', 2) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null ? [0, numOf(x.a[1])]
     : isCall(x, 'SUBSTR', 3) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null && numOf(x.a[2]) !== null ? [numOf(x.a[1]), numOf(x.a[1]) + numOf(x.a[2])]
       : isCall(x, 'RIGHT', 2) && eqx(x.a[0], SC) && numOf(x.a[1]) !== null ? [scLength - numOf(x.a[1]), scLength] : null
-  const sliced = (q) => {
+  const sliced = (q, keep) => {
     if (!frame.sc) return null
-    if (q.length === 1 && eqx(q[0], SC)) return { kind: 'this', withs: [], sizes: [] }
-    const withs = [], sizes = []
+    const withs = [], sizes = [], kinds = []
     let pos = 0
     for (const x of q) {
       const sp = span(x)
@@ -853,10 +831,22 @@ export function readCovenant(script, names = {}) {
       const op = fieldAt.indexOf(pos + 1)
       if (op >= 0 && sameBytes(x, [fields[op].width])) { pos += 1; continue }
       const k = fieldAt.indexOf(pos)
-      if (k < 0 || !written(fields[k], x, withs, sizes)) return null
-      pos += fields[k].width
+      if (k < 0) return null
+      const f = fields[k]
+      const sized = keep.some(s => sizeCheck(s, f.width) && eqx(s.e.l.a[0], x))
+      if (isCall(x, 'NUM2BIN', 2) && sameBytes(x.a[1], [f.width]) && !sized) {
+        kinds.push([f.name, 'number'])
+        if (!eqx(x.a[0], V(f.name))) withs.push({ name: f.name, e: x.a[0] })
+      } else if (eqx(x, V(f.name))) {
+        if (sized) sizes.push({ v: x, w: f.width })          // a $ field the program assigns, written as it stands
+      } else if (sized) {
+        kinds.push([f.name, 'bytes']); withs.push({ name: f.name, e: x }); sizes.push({ v: x, w: f.width })
+      } else return null
+      pos += f.width
     }
-    return pos === scLength ? { kind: 'this', withs, sizes } : null
+    if (pos !== scLength) return null
+    for (const [nm, k] of kinds) written.set(nm, k)
+    return { kind: 'this', withs, sizes }
   }
   const sizeCheck = (s, w) => s.t === 'verify' && s.e.t === 'bin' && s.e.op === '=' && isCall(s.e.l, 'SIZE', 1) && eqx(s.e.r, { t: 'num', v: w })
   const raise = (list, acc) => {
@@ -875,7 +865,7 @@ export function readCovenant(script, names = {}) {
       if (made) {
         const p = spine(made)
         const base = p[0].t === 'var' && acc.has(p[0].v) ? acc.get(p[0].v) : undefined
-        const items = p.slice(1).map(item)
+        const items = p.slice(1).map((x) => item(x, keep))
         if (base !== undefined && base !== null && items.every(Boolean)) {
           items.forEach((it, k) => {
             for (const z of it.sizes ?? []) {
@@ -895,6 +885,23 @@ export function readCovenant(script, names = {}) {
     return keep
   }
   ss = raise(ss, new Map([['OUTS', 0]]))
+
+  // each field's kind: as the outputs write it; else as the program reads it. Read as bytes it is $; as a number, or by
+  // the BIN2NUM the compiler gives a % field read as bytes, it is %; never read, $. Then that BIN2NUM goes.
+  const seen = new Map(fields.map(f => [f.name, new Set()]))
+  const withAs = (nm) => written.get(nm) === 'number' ? 'number' : 'bytes'
+  mapReadings(ss, withAs, (e, as) => {
+    if (as === 'bytes' && isCall(e, 'BIN2NUM', 1) && e.a[0].t === 'var' && seen.has(e.a[0].v)) { seen.get(e.a[0].v).add('converted'); return e }
+    if (e.t === 'var' && seen.has(e.v)) seen.get(e.v).add(as)
+    return undefined
+  })
+  for (const f of fields) {
+    const u = seen.get(f.name)
+    f.bytes = written.has(f.name) ? written.get(f.name) === 'bytes' : u.has('bytes') || !(u.has('converted') || u.has('number'))
+  }
+  const numericFields = new Set(fields.filter(f => !f.bytes).map(f => f.name))
+  ss = mapReadings(ss, withAs, (e, as) =>
+    as === 'bytes' && isCall(e, 'BIN2NUM', 1) && e.a[0].t === 'var' && numericFields.has(e.a[0].v) ? e.a[0] : undefined)
 
   // INPUT: the width checks the frame puts first (each output has taken its own), and BIN2NUM of a number input
   const decl = new Map(inputNames.map(nm => [nm, { name: nm, bytes: true, width: null }]))
@@ -981,5 +988,5 @@ export function readCovenant(script, names = {}) {
   const dim = 'DIM ' + fields.map(f => `${f.name}${f.bytes ? '$' : '%'}${f.width}`).join(', ')
   const inp = [...decl.values()].map(d => `${d.name}${d.bytes ? '$' : '%'}${d.width ?? ''}`)
   const text = [...(thread ? ['VERSION SV 1'] : []), dim, ...(inp.length ? ['INPUT ' + inp.join(', ')] : []), ...print(ss)].join('\n') + '\n'
-  return { ...out, text, inputs: [...decl.values()], target: thread ? 'thread' : 'mainnet' }
+  return { ...outOf(), text, inputs: [...decl.values()], target: thread ? 'thread' : 'mainnet' }
 }
