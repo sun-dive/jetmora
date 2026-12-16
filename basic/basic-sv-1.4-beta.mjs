@@ -22,6 +22,9 @@
  *   - the preimage read in one pass and gone, each field only where the program needs it: split where the script code
  *     starts and where the last 52 bytes do, those walked in order, the txid by SUBSTR; or in the order that leaves
  *     what a program reads most on top, the script code, then the value
+ *   - a version 2 spend's rules: the covenant ends with its outputs' check on top, the items under it left; a number
+ *     INPUT is read where the spend pushes it, as a % field is, BIN2NUM only where a word reads its bytes, its width
+ *     still checked
  *   - OUTPUT n = THIS: the script code (LEFT, SUBSTR and RIGHT of it), the fields the output writes put in, and each
  *     other run of it taken from the script code or written field by field, whichever looks fewer bytes. The script
  *     code's length is in the script, so a covenant is built until its length holds still. It is built three ways, the
@@ -277,13 +280,6 @@ export class Asm {
     names.slice().reverse().forEach(n => { this.pick(n, '_r'); this.raw(op(OP.OP_TOALTSTACK), 1, []) })
     const base = this.snap[this.snap.length - 1].length
     this.drop(this.st.length - base)
-    names.forEach(n => this.raw(op(OP.OP_FROMALTSTACK), 0, [n]))
-    return this
-  }
-  /** As armReturn, clearing the whole stack. */
-  armReturnFinal(names) {
-    names.slice().reverse().forEach(n => { this.pick(n, '_r'); this.raw(op(OP.OP_TOALTSTACK), 1, []) })
-    this.drop(this.st.length)
     names.forEach(n => this.raw(op(OP.OP_FROMALTSTACK), 0, [n]))
     return this
   }
@@ -1123,8 +1119,8 @@ export function compileState(src, env) {
 //                needs: the outputs' hash, the spent output's value and, where a word needs them, the lock time,
 //                the sequence and TXID; then the script code, peeled into PRE, the fields and SUF
 //   the program  its INPUTs checked and bound, then its statements
-//   the bind     HASH256 of the outputs it stated, then the spender's own, against the outputs' hash; the stack is
-//                cleared to that one result
+//   the bind     HASH256 of the outputs it stated, then the spender's own, against the outputs' hash: that result on
+//                top, ending the script, the items under it left (a version 2 spend may leave any)
 //
 // The words (statements only in a covenant, so 1.0's programs read as they did):
 //   INPUT key$33, n%2, data$         what every spend pushes, in this order: `$33` exactly 33 bytes, `$` any length,
@@ -1447,9 +1443,9 @@ export function mapReadings(body, withAs, f) {
 }
 
 /**
- * A covenant's program with each % field read where it is pushed: a number in any form, which every word that reads a
- * number takes. Where a word reads a % field's bytes (CAT, SAMEBYTES, a hash, …), or a name keeps it, BIN2NUM gives it
- * the number's own form, as the field was read before 1.4 beta. `numeric`: the % fields' names.
+ * A covenant's program with each % field and number INPUT read where it is pushed: a number in any form, which every
+ * word that reads a number takes. Where a word reads its bytes (CAT, SAMEBYTES, a hash, …), or a name keeps it,
+ * BIN2NUM gives it the number's own form, as it was read before 1.4 beta. `numeric`: their names.
  */
 function rawFieldsRead(body, numeric) {
   return mapReadings(body, (name) => numeric.has(name) ? 'number' : 'bytes',
@@ -1609,8 +1605,9 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, m
     if (taken.has(x.name)) throw new Error(`BASIC: ${x.name} is ${['PRE', 'SUF', 'TXID'].includes(x.name) ? 'the covenant\'s own' : 'named twice'}`)
     taken.add(x.name)
   }
-  const low = lowerCovenant(rawFieldsRead(body, new Set(layout.filter(f => !f.bytes).map(f => f.name))), layout, target,
-    fieldOffset, scLength, mode)
+  // the % fields and the number INPUTs, each read where it is pushed
+  const numbers = new Set([...layout.filter(f => !f.bytes), ...inputs.filter(i => !i.bytes)].map(x => x.name))
+  const low = lowerCovenant(rawFieldsRead(body, numbers), layout, target, fieldOffset, scLength, mode)
 
   const names = [...(low.need.sig ? ['_sig'] : []), ...inputs.map(i => i.name), '_spender', '_pre']
   const a = new Asm(names)
@@ -1629,14 +1626,12 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, m
   for (const i of inputs) {
     if (i.bytes) { if (i.width !== null) pre.push({ t: 'verify', e: { t: 'bin', op: '=', l: C('SIZE', V(i.name)), r: N(i.width) } }); continue }
     pre.push({ t: 'verify', e: { t: 'bin', op: '<=', l: C('SIZE', V(i.name)), r: N(i.width) } })
-    pre.push({ t: 'let', name: i.name, e: C('BIN2NUM', V(i.name)) })
   }
   a.num(0, '_outs')
   const bind = { t: 'let', name: '_ok', e: C('SAMEBYTES', C('HASH256', C('CAT', V('_outs'), V('_spender'))), V('_ho')) }
   // the program in fewer bytes; the frame before it as pushTxVerifyOps writes it, so the reader finds it
   const programFrom = a.ops.length
   const r = emitProgram([...pre, ...low.body, bind], a, env.consts ?? {}, env.maxOps ?? 500_000)
-  a.armReturnFinal(['_ok'])
   a.ops.splice(programFrom, a.ops.length - programFrom, ...smaller(a.ops.slice(programFrom)))
   const head = target === 'thread' ? DECLARATION_CHUNKS : []
   return { ops: [...head, ...a.ops], layout, inputs, signed: low.need.sig, assigned: r.assigned, unrolled: r.unrolled, target }

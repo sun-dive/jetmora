@@ -9,7 +9,9 @@
 //             fields left there and the preimage brought up from under them, then 1.4 beta's frame; at least 414 bytes
 //             fewer on mainnet, 139 on a thread. A mainnet covenant read back as 1.3 beta reads its own (but
 //             READS, below), its fields' kinds told from how it writes and reads them; every reading compiled again to its bytes
-//   spends    the test covenant and each of the others on BSV mainnet, spent as they should be and in ways they refuse:
+//   spends    the test covenant and each of the others on BSV mainnet, spent as they should be and in ways they refuse
+//             (a % field and a number INPUT read as bytes among them, the INPUT pushed as 0500 too), the covenant
+//             ending with its outputs' check on top and the items under it left:
 //             each spend built for 1.3 beta and for 1.4 beta (its funding input's nSequence counted down until the digest
 //             fits), judged by both judges (tools/spend-sv.mjs, and basic/test/spend-sv.php under php -n): the same
 //             verdicts. A 1.4 beta spend whose digest does not fit, and one whose preimage is not its own though its
@@ -143,11 +145,16 @@ const ROUND = [
   ['DIM b$32\nOUTPUT 0 = THIS WITH b = TXID\nOUTPUT 1 = THIS\n', { b: Array(32).fill(0) }, { fields: ['b'] }],
   // a % field read as bytes: where it is pushed it is four bytes, 05000000; as the number's own form, 05
   ['DIM n%4\nm = n\nVERIFY SAMEBYTES(n, &H05) AND SIZE(m) = 1\nOUTPUT 0 = THIS WITH n = n + 1\n', { n: 5 }, { fields: ['n'] }],
+  // a number INPUT read as bytes: a spend may push 5 as 0500, which BIN2NUM makes 05
+  ['DIM n%4\nINPUT a%2\nm = a\nVERIFY SAMEBYTES(a, &H05) AND SIZE(m) = 1\nOUTPUT 0 = THIS WITH n = a + n\n', { n: 1 }, { fields: ['n'], inputs: ['a'] }],
 ]
 // a name that keeps a % field holds BIN2NUM of it in 1.4 beta, so it reads back as a name of its own; 1.3 beta's peel
 // had made the field a number already, and its reading showed the copy as the field
 const READS = { 'DIM n%4\nm = n\nVERIFY SAMEBYTES(n, &H05) AND SIZE(m) = 1\nOUTPUT 0 = THIS WITH n = n + 1\n':
-  'DIM n%4\nt1 = n\nVERIFY SAMEBYTES(n, 5) AND SIZE(t1) = 1\nOUTPUT 0 = THIS WITH n = n + 1\n' }
+  'DIM n%4\nt1 = n\nVERIFY SAMEBYTES(n, 5) AND SIZE(t1) = 1\nOUTPUT 0 = THIS WITH n = n + 1\n',
+// and so does a name that keeps a number INPUT: 1.3 beta made it a number where the program began
+'DIM n%4\nINPUT a%2\nm = a\nVERIFY SAMEBYTES(a, &H05) AND SIZE(m) = 1\nOUTPUT 0 = THIS WITH n = a + n\n':
+  'DIM n%4\nINPUT a%2\nt1 = a\nVERIFY SAMEBYTES(a, 5) AND SIZE(t1) = 1\nOUTPUT 0 = THIS WITH n = a + n\n' }
 /** true, or what differs (above, covenants) */
 function frameSwapped(src, state, thread) {
   const s = (thread ? 'VERSION SV 1\n' : '') + src, scope = thread ? v14.THREAD_SCOPE : v14.COVENANT_SCOPE
@@ -246,7 +253,7 @@ for (const [what, want, o] of SPENDS) {
   built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
 }
 // the other covenants: each output's state is the covenant compiled with it, as a wallet writes it
-const [, R1, R2, R3, R4, R5, R6] = ROUND.map((r) => r[0])
+const [, R1, R2, R3, R4, R5, R6, R7] = ROUND.map((r) => r[0])
 const B2 = Array(33).fill(2), SIGNED = { src: R2, state: { k: HOLDER.pub, n: 9 }, signer: HOLDER, inputs: { x: NEW.pub } }
 const OTHERS = [
   ['k = x', true, { src: R1, state: { k: B2 }, inputs: { x: NEW.pub }, outs: (v) => [THIS(v, { k: NEW.pub }, R1)] }],
@@ -265,6 +272,9 @@ const OTHERS = [
   ['b = TXID, then THIS with b changed', false, { src: R5, state: { b: ZERO32 }, outs: (v) => [THIS(v, { b: [...PREV] }, R5), THIS(v, { b: [...PREV] }, R5)] }],
   ['a % field read as bytes, n = 5', true, { src: R6, state: { n: 5 }, outs: (v) => [THIS(v, { n: 6 }, R6)] }],
   ['a % field read as bytes, n = 6', false, { src: R6, state: { n: 6 }, outs: (v) => [THIS(v, { n: 7 }, R6)] }],
+  ['a number INPUT read as bytes, 5 pushed as 0500', true, { src: R7, state: { n: 1 }, inputs: { a: [0x05, 0x00] }, outs: (v) => [THIS(v, { n: 6 }, R7)] }],
+  ['a number INPUT read as bytes, 5 pushed as 05', true, { src: R7, state: { n: 1 }, inputs: { a: 5 }, outs: (v) => [THIS(v, { n: 6 }, R7)] }],
+  ['a number INPUT read as bytes, the sum wrong', false, { src: R7, state: { n: 1 }, inputs: { a: [0x05, 0x00] }, outs: (v) => [THIS(v, { n: 5 }, R7)] }],
 ]
 // a $ field read only as a number reads back as a % field: the same bytes either way
 {

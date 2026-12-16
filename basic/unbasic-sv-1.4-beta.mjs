@@ -7,7 +7,8 @@
  * `readCovenant` reads back with its words: one basic-sv-1.4-beta.mjs compiles, its frame that compiler's, its fields
  * left where the script pushes them, and OUTPUT n = THIS from the script code's slices (LEFT, SUBSTR, RIGHT) and fields.
  * A field's kind, % or $, is how an output writes it (NUM2BIN to its width, or bytes whose width is checked); else how
- * the program reads it: as bytes, $; as a number, or by the BIN2NUM the compiler gives a % field read as bytes, %.
+ * the program reads it: as bytes, $; as a number, or by the BIN2NUM the compiler gives a % field read as bytes, %. A
+ * number INPUT is one whose width is checked as at most, and the BIN2NUM it is given where read as bytes goes too.
  *
  * 1.3 beta, as it began from 1.2 beta (unbasic-sv-1.2-beta.mjs): every script 1.2 beta reads, 1.3 beta reads the same.
  * What it adds is what
@@ -910,24 +911,8 @@ export function readCovenant(script, names = {}) {
     ss = ss.slice(1)
   }
   const numbers = [...decl.values()].filter(d => !d.bytes).map(d => d.name)
-  const unnum = (e) => isCall(e, 'BIN2NUM', 1) && e.a[0].t === 'var' && numbers.includes(e.a[0].v) ? e.a[0]
-    : e.t === 'bin' ? { ...e, l: unnum(e.l), r: unnum(e.r) } : e.t === 'neg' ? { ...e, e: unnum(e.e) }
-      : e.t === 'call' ? { ...e, a: e.a.map(unnum) } : e
-  const renames = []
-  const bareNum = (list) => {
-    const keep = []
-    for (const s of list) {
-      if (s.t === 'let' && /^t\d+$/.test(s.name) && isCall(s.e, 'BIN2NUM', 1) && s.e.a[0].t === 'var' && numbers.includes(s.e.a[0].v)) {
-        renames.push([s.name, s.e.a[0].v])
-        continue
-      }
-      keep.push(s.t === 'if' ? { ...s, then: bareNum(s.then), else: bareNum(s.else) } : s)
-    }
-    return keep
-  }
-  ss = bareNum(ss)
-  for (const [from, to] of renames) ss = mapExprs(ss, (e) => rename(e, from, to))
-  ss = mapExprs(ss, unnum)
+  ss = mapReadings(ss, withAs, (e, as) =>
+    as === 'bytes' && isCall(e, 'BIN2NUM', 1) && e.a[0].t === 'var' && numbers.includes(e.a[0].v) ? e.a[0] : undefined)
 
   // a name an IF's arms join is declared before it; where no path reads that first value, the line goes
   const readsIn = (s, nm) => {
