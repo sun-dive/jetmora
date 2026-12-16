@@ -30,6 +30,9 @@
  *     them stays where it is in both arms, and each arm ends with those values above it in one order, what else it
  *     left dropped. Then SWAP SWAP, DUP DROP and OVER DROP go, OVER OVER is 2DUP, and an empty arm goes (ELSE ENDIF as
  *     ENDIF, IF ELSE as NOTIF)
+ *   - a $ field's new value is checked for its width only where that width is not sure (`widthsAt`): each value
+ *     followed as the program runs, a hash 32 or 20 bytes, NUM2BIN, LEFT, RIGHT and SUBSTR the length they are given,
+ *     CAT its two together, a field its own width, TXID 32; what an INPUT gives is never sure, so it is always checked
  *   - OUTPUT n = THIS: the script code (LEFT, SUBSTR and RIGHT of it), the fields the output writes put in, and each
  *     other run of it taken from the script code or written field by field, whichever looks fewer bytes. The script
  *     code's length is in the script, so a covenant is built until its length holds still. THIS is written three ways,
@@ -633,6 +636,72 @@ const WORD2 = {
   SAMEBYTES: OP.OP_EQUAL, CHECKSIG: OP.OP_CHECKSIG,
 }
 
+/** Folding is in BigInt: its division truncates toward zero as OP_DIV does; a double does not past 2^53. */
+const divz = (l, r) => {
+  if (r === 0n) throw new Error('BASIC: a division by zero the compiler can already see - the spend would fail')
+  return l / r
+}
+
+/**
+ * An expression's value when it is known as the program compiles (`consts`, and the FOR counters `loopVars` holds),
+ * else undefined: for `^`, FOR bounds and FOR counters.
+ */
+function constValue(e, consts, loopVars) {
+  const SB = BigInt(BASIC_S)
+  const constEval = (x) => constValue(x, consts, loopVars)
+  switch (e.t) {
+    case 'num': return BigInt(Math.round(e.v))
+    case 'bytes': return undefined
+    case 'var': {
+      const lv = loopVars.get(e.v)
+      if (lv !== undefined) return lv
+      if (Object.prototype.hasOwnProperty.call(consts, e.v)) return BigInt(Math.round(consts[e.v]))
+      return undefined
+    }
+    case 'neg': { const x = constEval(e.e); return x === undefined ? undefined : -x }
+    case 'bin': {
+      const l = constEval(e.l), r = constEval(e.r)
+      if (l === undefined || r === undefined) return undefined
+      switch (e.op) {
+        case '+': return l + r
+        case '-': return l - r
+        case '*': return l * r
+        case '/': return divz(l, r)
+        case '^': {
+          if (r < 0n) throw new Error(`BASIC: ${l} ^ ${r} - a negative power is not a whole number`)
+          if (r > 4096n) throw new Error(`BASIC: ${l} ^ ${r} - that exponent would build a number ` +
+            'nobody can carry in a script')
+          return l ** r
+        }
+        case 'AND': return (l !== 0n && r !== 0n) ? 1n : 0n
+        case 'OR': return (l !== 0n || r !== 0n) ? 1n : 0n
+        case '=': return l === r ? 1n : 0n
+        case '<>': return l !== r ? 1n : 0n
+        case '<': return l < r ? 1n : 0n
+        case '>': return l > r ? 1n : 0n
+        case '<=': return l <= r ? 1n : 0n
+        case '>=': return l >= r ? 1n : 0n
+      }
+      return undefined
+    }
+    case 'call': {
+      const v = e.a.map(constEval)
+      if (v.some(x => x === undefined)) return undefined
+      switch (e.f) {
+        case 'MIN': return v.length === 2 ? (v[0] < v[1] ? v[0] : v[1]) : undefined
+        case 'MAX': return v.length === 2 ? (v[0] > v[1] ? v[0] : v[1]) : undefined
+        case 'ABS': return v.length === 1 ? (v[0] < 0n ? -v[0] : v[0]) : undefined
+        case 'NOT': return v.length === 1 ? (v[0] === 0n ? 1n : 0n) : undefined
+        case 'FMUL': return v.length === 2 ? divz(v[0] * v[1], SB) : undefined
+        case 'FDIV': return v.length === 2 ? divz(v[0] * SB, v[1]) : undefined
+        case 'MOD': return v.length === 2 ? (divz(v[0], v[1]), v[0] % v[1]) : undefined
+        case 'WITHIN': return v.length === 3 ? ((v[0] >= v[1] && v[0] < v[2]) ? 1n : 0n) : undefined
+      }
+      return undefined
+    }
+  }
+}
+
 /**
  * Compile statements onto `a`, a stack model that already exists. `moves` (a covenant's program): a value read for
  * the last time is moved (ROLL) rather than copied, and an IF's arms end alike without the alt stack (`branch`).
@@ -654,69 +723,10 @@ function emitProgram(prog, a, consts, maxOps, moves = false) {
 
   /** trunc(x·y / 2^32) */
   const fmul = () => { a.o(OP.OP_MUL, 2, ['_p']); a.num(BASIC_S); a.o(OP.OP_DIV, 2, ['_q']) }
-
-  /** Folding is in BigInt: its division truncates toward zero as OP_DIV does; a double does not past 2^53. */
-  const divz = (l, r) => {
-    if (r === 0n) throw new Error('BASIC: a division by zero the compiler can already see - the spend would fail')
-    return l / r
-  }
   const SAFE = BigInt(Number.MAX_SAFE_INTEGER)
-  const SB = BigInt(BASIC_S)
 
   /** An expression's value if knowable now, else undefined. Only for `^`, FOR bounds and FOR counters. */
-  function constEval(e) {
-    switch (e.t) {
-      case 'num': return BigInt(Math.round(e.v))
-      case 'bytes': return undefined
-      case 'var': {
-        const lv = loopVars.get(e.v)
-        if (lv !== undefined) return lv
-        if (Object.prototype.hasOwnProperty.call(consts, e.v)) return BigInt(Math.round(consts[e.v]))
-        return undefined
-      }
-      case 'neg': { const x = constEval(e.e); return x === undefined ? undefined : -x }
-      case 'bin': {
-        const l = constEval(e.l), r = constEval(e.r)
-        if (l === undefined || r === undefined) return undefined
-        switch (e.op) {
-          case '+': return l + r
-          case '-': return l - r
-          case '*': return l * r
-          case '/': return divz(l, r)
-          case '^': {
-            if (r < 0n) throw new Error(`BASIC: ${l} ^ ${r} - a negative power is not a whole number`)
-            if (r > 4096n) throw new Error(`BASIC: ${l} ^ ${r} - that exponent would build a number ` +
-              'nobody can carry in a script')
-            return l ** r
-          }
-          case 'AND': return (l !== 0n && r !== 0n) ? 1n : 0n
-          case 'OR': return (l !== 0n || r !== 0n) ? 1n : 0n
-          case '=': return l === r ? 1n : 0n
-          case '<>': return l !== r ? 1n : 0n
-          case '<': return l < r ? 1n : 0n
-          case '>': return l > r ? 1n : 0n
-          case '<=': return l <= r ? 1n : 0n
-          case '>=': return l >= r ? 1n : 0n
-        }
-        return undefined
-      }
-      case 'call': {
-        const v = e.a.map(constEval)
-        if (v.some(x => x === undefined)) return undefined
-        switch (e.f) {
-          case 'MIN': return v.length === 2 ? (v[0] < v[1] ? v[0] : v[1]) : undefined
-          case 'MAX': return v.length === 2 ? (v[0] > v[1] ? v[0] : v[1]) : undefined
-          case 'ABS': return v.length === 1 ? (v[0] < 0n ? -v[0] : v[0]) : undefined
-          case 'NOT': return v.length === 1 ? (v[0] === 0n ? 1n : 0n) : undefined
-          case 'FMUL': return v.length === 2 ? divz(v[0] * v[1], SB) : undefined
-          case 'FDIV': return v.length === 2 ? divz(v[0] * SB, v[1]) : undefined
-          case 'MOD': return v.length === 2 ? (divz(v[0], v[1]), v[0] % v[1]) : undefined
-          case 'WITHIN': return v.length === 3 ? ((v[0] >= v[1] && v[0] < v[2]) ? 1n : 0n) : undefined
-        }
-        return undefined
-      }
-    }
-  }
+  const constEval = (e) => constValue(e, consts, loopVars)
 
   /** No constant folding here: the script says what the program says. */
   function emit(e) {
@@ -1307,7 +1317,8 @@ export function compileState(src, env) {
 //   INPUT key$33, n%2, data$         what every spend pushes, in this order: `$33` exactly 33 bytes, `$` any length,
 //                                    `%2` a number of at most 2 bytes (`%` at most 8), read as BIN2NUM reads it
 //   OUTPUT n = THIS [WITH f = v, …]  output n is this script, its fields as they stand but f = v, holding the
-//                                    satoshis of the output spent
+//                                    satoshis of the output spent; a $ field's v checked for its width where that
+//                                    width is not sure (widthsAt)
 //   OUTPUT n = PAY amount TO key     output n pays amount satoshis to key's address, key a public key (P2PKH)
 //   SIGNED BY key                    the spend carries a signature by key: one signature, whichever key asks
 //   NOT BEFORE t                     the lock time is at least t and of t's kind (below 500,000,000 a block
@@ -1623,6 +1634,107 @@ export function mapReadings(body, withAs, f) {
   return body.map(stmt)
 }
 
+/** Script's number encoding read back: sign-magnitude, little-endian, any length. */
+function numberOf(d) {
+  if (!d.length) return 0
+  let x = 0
+  for (let i = d.length - 1; i >= 0; i--) x = x * 256 + (i === d.length - 1 ? d[i] & 0x7f : d[i])
+  return (d[d.length - 1] & 0x80) ? -x : x
+}
+
+const HASHED = new Map([['SHA256', 32], ['HASH256', 32], ['HASH160', 20], ['RIPEMD160', 20], ['SHA1', 20]])
+const KEEPS_WIDTH = new Map([['INVERT', 1], ['LSHIFT', 2], ['RSHIFT', 2]])
+const SAME_SIZE = new Set(['BITAND', 'BITOR', 'BITXOR'])
+
+/**
+ * The width in bytes each value of a covenant's program is sure to have, followed as the program runs: `at.get(s)(e)`
+ * is e's width where statement s begins, or null where it may vary, for each statement `want(s)` names. A name has
+ * the width of the value it was last given; after an IF, the one both arms leave it, else none; a FOR is followed
+ * trip by trip, its counter that trip's number. `start`: the names the program begins with, each { w: its width, or
+ * null }. A value's width: a push's, its bytes; a hash's, 32 or 20; NUM2BIN, LEFT, RIGHT and SUBSTR to a length known
+ * as the program compiles, that length (they fail at any other); CAT, its two together; BITAND, BITOR and BITXOR
+ * (which fail unless both sides are one size), INVERT, LSHIFT and RSHIFT, their bytes'. The reader shares it, so a
+ * reading is sure of the widths its program was.
+ */
+export function widthsAt(body, start, consts = {}, want = () => true, maxOps = 500_000) {
+  const at = new Map()
+  const isConst = (k) => Object.prototype.hasOwnProperty.call(consts, k)
+  let trips = 0
+  // names: each name's { w: width or null, n: the number it is as the program compiles, or undefined }
+  const sure = (names, counters) => {
+    const number = (e) => {
+      if (!e) return undefined
+      if (e.t === 'num') return Math.round(e.v)
+      if (e.t === 'bytes') return numberOf(e.d)
+      if (e.t !== 'var') return undefined
+      if (counters.has(e.v)) return Number(counters.get(e.v))
+      return isConst(e.v) ? Math.round(consts[e.v]) : names.get(e.v)?.n
+    }
+    const length = (e) => { const n = number(e); return Number.isInteger(n) && n >= 0 ? n : null }
+    const width = (e) => {
+      if (!e) return null
+      if (e.t === 'bytes') return e.d.length
+      if (e.t === 'num') return snum(Math.round(e.v)).length
+      if (e.t === 'var') return counters.has(e.v) || isConst(e.v) ? snum(number(e)).length : names.get(e.v)?.w ?? null
+      if (e.t !== 'call') return null
+      const [x, y, z] = e.a
+      if (HASHED.has(e.f) && e.a.length === 1) return HASHED.get(e.f)
+      if ((e.f === 'NUM2BIN' || e.f === 'LEFT' || e.f === 'RIGHT') && e.a.length === 2) return length(y)
+      if (e.f === 'SUBSTR' && e.a.length === 3) return length(z)
+      if (e.f === 'CAT' && e.a.length === 2) { const l = width(x), r = width(y); return l === null || r === null ? null : l + r }
+      if (SAME_SIZE.has(e.f) && e.a.length === 2) return width(x) ?? width(y)
+      if (KEEPS_WIDTH.get(e.f) === e.a.length) return width(x)
+      return null
+    }
+    return { width, number, length }
+  }
+  const setIn = (ss, into = new Set()) => {
+    for (const s of ss) {
+      if (s.t === 'let') into.add(s.name)
+      else if (s.t === 'split') { into.add(s.left); into.add(s.right) }
+      else if (s.t === 'if') { setIn(s.then, into); setIn(s.else, into) }
+      else if (s.t === 'for') setIn(s.body, into)
+    }
+    return into
+  }
+  const walk = (ss, names, counters) => {
+    for (const s of ss) {
+      if (want(s)) at.set(s, sure(new Map(names), new Map(counters)).width)
+      const { width, number, length } = sure(names, counters)
+      if (s.t === 'let') names.set(s.name, { w: width(s.e), n: number(s.e) })
+      else if (s.t === 'split') {
+        const n = length(s.at), w = width(s.of)
+        names.set(s.left, { w: n, n: undefined })
+        names.set(s.right, { w: n === null || w === null ? null : w - n, n: undefined })
+      } else if (s.t === 'if') {
+        const a = new Map(names), b = new Map(names)
+        walk(s.then, a, counters)
+        walk(s.else, b, counters)
+        names.clear()
+        for (const [k, x] of a) {
+          const y = b.get(k)
+          if (y) names.set(k, { w: x.w === y.w ? x.w : null, n: x.n === y.n ? x.n : undefined })
+        }
+      } else if (s.t === 'for') {
+        const bound = (e) => { try { return constValue(e, consts, counters) } catch { return undefined } }
+        const from = bound(s.from), to = bound(s.to), step = s.step ? bound(s.step) : 1n
+        const laid = from === undefined || to === undefined || step === undefined || step === 0n ? null
+          : (step > 0n ? to >= from : to <= from) ? (to - from) / step + 1n : 0n
+        // a loop the compiler refuses, or too long to follow: what it sets is not sure
+        if (laid === null || laid + BigInt(trips) > BigInt(maxOps)) {
+          for (const n of setIn(s.body)) names.set(n, { w: null, n: undefined })
+          continue
+        }
+        trips += Number(laid)
+        for (let i = from; step > 0n ? i <= to : i >= to; i += step) { counters.set(s.name, i); walk(s.body, names, counters) }
+        counters.delete(s.name)
+      }
+    }
+  }
+  walk(body, new Map([...start].map(([k, v]) => [k, { w: v.w ?? null, n: undefined }])), new Map())
+  return at
+}
+
 /**
  * A covenant's program with each % field and number INPUT read where it is pushed: a number in any form, which every
  * word that reads a number takes. Where a word reads its bytes (CAT, SAMEBYTES, a hash, …), or a name keeps it,
@@ -1633,8 +1745,11 @@ function rawFieldsRead(body, numeric) {
     (e, as) => e.t === 'var' && numeric.has(e.v) && as === 'bytes' ? { t: 'call', f: 'BIN2NUM', a: [e] } : undefined)
 }
 
-/** The covenant's words written out (`mode`, how THIS writes the script code's runs: 'best', 'slices' or 'fields'). */
-function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLength = 0, mode = 'best') {
+/**
+ * The covenant's words written out (`mode`, how THIS writes the script code's runs: 'best', 'slices' or 'fields';
+ * `widths`, widthsAt's for each OUTPUT).
+ */
+function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLength = 0, mode = 'best', widths = new Map()) {
   const V = (v) => ({ t: 'var', v }), N = (v) => ({ t: 'num', v }), B = (d) => ({ t: 'bytes', d })
   const C = (f, ...a) => ({ t: 'call', f, a })
   const bin = (o, l, r) => ({ t: 'bin', op: o, l, r })
@@ -1643,7 +1758,8 @@ function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLeng
   const thread = target === 'thread'
   const fields = new Map(layout.map(f => [f.name, f]))
 
-  // a $ field the program assigns is checked for its width wherever an output carries it
+  // a $ field's new value, and one the program assigns, is checked for its width wherever an output carries it, but
+  // where that width is sure (widthsAt)
   const assigned = new Set()
   const scan = (ss) => ss.forEach(s => {
     if (s.t === 'let') assigned.add(s.name)
@@ -1673,13 +1789,15 @@ function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLeng
    * not as it stands, where it was pushed. A field it writes is always written; of the rest, the runs cost least as
    * `mode` says: 'best' as it looks cheapest, 'slices' every run it can from the script code, 'fields' every field.
    */
-  const thisScript = (withs, out) => {
+  const thisScript = (withs, out, width) => {
     for (const x of withs) {
       if (!fields.has(x.name)) throw new Error(`BASIC: THIS WITH ${x.name}: ${x.name} is not one of the DIM fields`)
     }
     need.sc = true
     const value = layout.map((f) => withs.find(y => y.name === f.name)?.e ?? (assigned.has(f.name) ? V(f.name) : null))
-    layout.forEach((f, i) => { if (f.bytes && value[i]) out.push(verify(bin('=', C('SIZE', value[i]), N(f.width)))) })
+    layout.forEach((f, i) => {
+      if (f.bytes && value[i] && width(value[i]) !== f.width) out.push(verify(bin('=', C('SIZE', value[i]), N(f.width))))
+    })
     const units = [{ from: 0, to: fieldAt[0] - 1, put: null, data: false }]
     layout.forEach((f, i) => {
       units.push({ from: fieldAt[i] - 1, to: fieldAt[i], put: B([f.width]), data: false })
@@ -1724,7 +1842,7 @@ function lowerCovenant(body, layout, target = 'mainnet', fieldOffset = 1, scLeng
         const payHead = thread ? [0x1e, ...SV1_DECLARATION, 0x76, 0xa9, 0x14] : [0x19, 0x76, 0xa9, 0x14]
         if (s.kind === 'this') need.v8 = true
         const bytes = s.kind === 'this'
-          ? C('CAT', V('_v8'), thisScript(s.withs, out))
+          ? C('CAT', V('_v8'), thisScript(s.withs, out, widths.get(s) ?? (() => null)))
           : C('CAT', C('CAT', C('CAT', C('NUM2BIN', s.amount, N(8)), B(payHead)), C('HASH160', s.key)), B([0x88, 0xac]))
         out.push({ t: 'let', name: '_outs', e: C('CAT', V('_outs'), bytes) })
         count++
@@ -1788,7 +1906,11 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, m
   }
   // the % fields and the number INPUTs, each read where it is pushed
   const numbers = new Set([...layout.filter(f => !f.bytes), ...inputs.filter(i => !i.bytes)].map(x => x.name))
-  const low = lowerCovenant(rawFieldsRead(body, numbers), layout, target, fieldOffset, scLength, mode)
+  const program = rawFieldsRead(body, numbers)
+  // each field its width, as the script pushes it; TXID 32 bytes; an INPUT none
+  const start = new Map([...layout.map(f => [f.name, { w: f.width }]), ...inputs.map(i => [i.name, { w: null }]), ['TXID', { w: 32 }]])
+  const widths = widthsAt(program, start, env.consts ?? {}, (s) => s.t === 'output', env.maxOps ?? 500_000)
+  const low = lowerCovenant(program, layout, target, fieldOffset, scLength, mode, widths)
 
   const names = [...(low.need.sig ? ['_sig'] : []), ...inputs.map(i => i.name), '_spender', '_pre']
   const a = new Asm(names)

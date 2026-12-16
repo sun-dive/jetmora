@@ -19,6 +19,11 @@
 //   arms      covenants whose IF arms end alike in each way the compiler has: a value an inner IF gives that the outer
 //             keeps under its arms, one assigned and never read, an IF in a FOR, an empty arm, two values given in
 //             opposite orders; each read back, mainnet and thread, and spent as above
+//   widths    covenants writing $ fields: each word whose width is sure (a hash, NUM2BIN, LEFT, RIGHT, SUBSTR, CAT,
+//             BITAND, INVERT), widths joined after an IF, a FOR's trips, a length named as a constant or a name, a field
+//             the program sets; the SIZE opcodes each should have, mainnet; each read back, mainnet and thread, and
+//             compiled again to its bytes but for two shapes the reader does not give back. Spent as above, with outputs
+//             made to fit around a value of another width: refused by the width check, as nothing else would
 //   sweep     programs made at random (seeded): nested IFs, an IF in a FOR, names given anew in arms; each smaller than
 //             1.3 beta compiles it, and spent as above with the values its BASIC gives, worked out here, and with one
 //             byte of them changed
@@ -249,7 +254,7 @@ function spendOf(v, o, { fit = true, own = true } = {}) {
   const pre = bip143Preimage(pushed, 0, lock, AMOUNT, 0x41), own_ = bip143Preimage(tx, 0, lock, AMOUNT, 0x41)
   const sig = o.signer ? [...nodeSign('sha256', sha256(own_), o.signer.priv), 0x41] : []
   const unlocking = Uint8Array.from(v.toBytes(v.covenantUnlock(cov, { sig, inputs: o.inputs ?? { spend: o.spend, newHolder: NEW.pub },
-    spenderOutputs: spender.flatMap(outBytes), preimage: [...pre] })))
+    spenderOutputs: o.spenderBytes ?? spender.flatMap(outBytes), preimage: [...pre] })))
   tx.inputs[0].script = unlocking
   return { tx, lock, unlocking, tries }
 }
@@ -323,6 +328,93 @@ for (const src of [J1, J2, J3]) {
   }
 }
 for (const [what, want, o] of JOINS) {
+  built.push({ what: `1.3 beta: ${what}`, want, ...spendOf(v13, o) })
+  built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
+}
+
+// ── widths: a $ field's new value whose width is sure goes unchecked, every other is checked ──────────────────────────
+const Z = (n) => Array(n).fill(0)
+const WORDS = 'DIM b$32, h$20, c$4, d$4, t$6, e$5\nINPUT x$\nOUTPUT 0 = THIS WITH b = SHA256(x), h = HASH160(x), c = RIGHT(x, 4), ' +
+  'd = SUBSTR(x, 1, 4), t = CAT(LEFT(x, 2), &H01020304), e = CAT(INVERT(BITAND(LEFT(x, 4), &HFFFF0000)), &H00)\n'
+const JOINED = 'DIM b$32, c$4\nINPUT x$, n%1\ny = TXID\nIF n = 1 THEN y = HASH160(x)\nv = LEFT(x, 4)\nIF n = 2 THEN v = RIGHT(x, 4)\nOUTPUT 0 = THIS WITH b = y, c = v\n'
+const RAW = 'DIM b$32, n%2\nVERIFY n > 0 OR SAMEBYTES(b, NUM2BIN(0, 32))\nOUTPUT 0 = THIS WITH b = NUM2BIN(0, 32), n = n + 1\n'
+const LOOSE = 'DIM c$4\nINPUT x$\nOUTPUT 0 = THIS WITH c = LEFT(x, 3)\n'
+const FLOW = 'DIM c$4, k$3\nINPUT n%1\nz = &H00\nFOR i = 1 TO 3\n  z = CAT(z, NUM2BIN(i, 1))\nNEXT i\ns = 3\nw = NUM2BIN(n, s)\ns = 5\nOUTPUT 0 = THIS WITH c = z, k = w\n'
+const SET = 'DIM b$32, k$33, n%2\nINPUT x$\nIF SAMEBYTES(b, NUM2BIN(0, 32)) THEN b = TXID\nk = CAT(LEFT(x, 1), SHA256(x))\nOUTPUT 0 = THIS WITH n = n + 1\nOUTPUT 1 = THIS WITH b = NUM2BIN(0, 32)\n'
+const WORDS0 = { b: ZERO32, h: Z(20), c: Z(4), d: Z(4), t: Z(6), e: Z(5) }
+// [what, source, state, names, consts, SIZE opcodes on mainnet (the frame's one, a number INPUT's, the program's own,
+// the width checks), its reading: compiled again to its bytes (or only read: a shape the reader does not give back)]
+const WIDTHS = [
+  ['each word\'s width', WORDS, WORDS0, { fields: Object.keys(WORDS0), inputs: ['x'] }, {}, 1, true],
+  ['joined: 32 or 20 bytes checked, 4 or 4 not', JOINED, { b: ZERO32, c: Z(4) }, { fields: ['b', 'c'], inputs: ['x', 'n'] }, {}, 3, true],
+  ['NUM2BIN to a $ field read as bytes', RAW, { b: ZERO32, n: 0 }, { fields: ['b', 'n'] }, {}, 1, true],
+  ['a sure width not the field\'s, checked', LOOSE, { c: Z(4) }, { fields: ['c'], inputs: ['x'] }, {}, 2, true],
+  ['the program\'s own check before a sure width', 'DIM b$32\nVERIFY SIZE(TXID) = 32\nOUTPUT 0 = THIS WITH b = TXID\n', { b: ZERO32 }, { fields: ['b'] }, {}, 2, true],
+  ['a length named as a constant', 'DIM c$4\nINPUT x$\nOUTPUT 0 = THIS WITH c = LEFT(x, N)\n', { c: Z(4) }, { fields: ['c'], inputs: ['x'] }, { N: 4 }, 1, true],
+  ['a FOR\'s trips, a length named and changed after', FLOW, { c: Z(4), k: Z(3) }, { fields: ['c', 'k'], inputs: ['n'] }, {}, 2, false],
+  ['a field set in an arm and from a CAT', SET, { b: ZERO32, k: Z(33), n: 1 }, { fields: ['b', 'k', 'n'], inputs: ['x'] }, {}, 1, false],
+]
+let widthsSized = 0, widthsRead = 0
+for (const [what, src, state, names, consts, sizes, again] of WIDTHS) {
+  const m = v14.compileCovenant(src, { state, consts }), n = m.ops.filter(c => !c.data && c.op === v14.OP.OP_SIZE).length
+  check(n === sizes, `${what}: ${n} SIZE opcodes, not ${sizes}`)
+  if (n === sizes) widthsSized++
+  for (const s of [src, 'VERSION SV 1\n' + src]) {
+    const bytes = v14.compileCovenant(s, { state, consts }).script, r = reader.readCovenant(bytes, names)
+    const outputs = (r.text ?? '').split('\n').filter(l => l.trim().startsWith('OUTPUT')).length
+    let same = !again
+    if (again) try { same = r.text != null && hex(v14.compileCovenant(r.text, { state }).script) === hex(bytes) } catch { same = false }
+    check(r.text != null && outputs === (src.match(/OUTPUT/g) ?? []).length && same,
+      `${what}${s === src ? '' : ', thread'}: ${r.text == null ? `not read back: ${r.why}` : !same ? 'its reading compiles to other bytes' : 'an output not read as one'}`)
+    if (r.text != null && same) widthsRead++
+  }
+}
+const rawRead = reader.readCovenant(v14.compileCovenant(RAW, { state: { b: ZERO32, n: 0 } }).script, { fields: ['b', 'n'] }).text ?? ''
+check(rawRead.startsWith('DIM b$32, n%2\n') && rawRead.includes('THIS WITH b = NUM2BIN(0, 32)'), `a $ field written as NUM2BIN and read as bytes, read back as: ${rawRead}`)
+{
+  // a $ field written only as NUM2BIN and read only as a number reads back as a % field: the same bytes either way
+  const src = 'DIM k$4\nVERIFY k >= 0\nOUTPUT 0 = THIS WITH k = NUM2BIN(7, 4)\n', bytes = v14.compileCovenant(src, { state: { k: Z(4) } }).script
+  const r = reader.readCovenant(bytes, { fields: ['k'] })
+  let again
+  try { again = hex(v14.compileCovenant(r.text, { state: { k: 0 } }).script) } catch (e) { again = e.message }
+  check(/DIM k%4/.test(r.text ?? '') && /THIS WITH k = 7/.test(r.text ?? '') && again === hex(bytes), `a $ field written only as NUM2BIN: ${r.text ?? r.why}`)
+}
+/**
+ * An output the covenant writes with one field's value of another width, its script made whole again with bytes
+ * after it that the spender's outputs supply: what a width check refuses, and nothing else would.
+ */
+const madeToFit = (v, src, state, field, value) => {
+  const cov = v.compileCovenant(src, { state }), k = cov.layout.findIndex(f => f.name === field)
+  const at = cov.layout.slice(0, k).reduce((n, f) => n + 1 + f.width, 0) + 1, width = cov.layout[k].width
+  const extra = Array(width - value.length).fill(0x51)
+  return { out: { value: AMOUNT, script: Uint8Array.from([...cov.script.slice(0, at), ...value, ...cov.script.slice(at + width), ...extra]) },
+    bytes: [...extra, ...outBytes(change)] }
+}
+const X10 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+const words = (x, d = x.slice(1, 5)) => ({ b: [...sha256(x)], h: hash160(x), c: x.slice(-4), d, t: [x[0], x[1], 1, 2, 3, 4], e: [~x[0] & 0xff, ~x[1] & 0xff, 0xff, 0xff, 0] })
+const fit = (src, state, inputs, outState, field, value) => ({ src, state, inputs, spender: [change], outs: (v) => [madeToFit(v, src, outState, field, value).out],
+  get spenderBytes() { return madeToFit(v14, src, outState, field, value).bytes } })
+const SET0 = { b: ZERO32, k: Z(33), n: 1 }, SETK = [9, ...sha256([9, 8, 7])]
+const WSPENDS = [
+  ['each word\'s width, x of 10 bytes', true, { src: WORDS, state: WORDS0, inputs: { x: X10 }, outs: (v) => [THIS(v, words(X10), WORDS)] }],
+  ['each word\'s width, d not x\'s bytes 1 to 4', false, { src: WORDS, state: WORDS0, inputs: { x: X10 }, outs: (v) => [THIS(v, words(X10, X10.slice(0, 4)), WORDS)] }],
+  ['each word\'s width, x of 3 bytes: RIGHT(x, 4) fails', false, { src: WORDS, state: WORDS0, inputs: { x: [1, 2, 3] }, outs: (v) => [THIS(v, WORDS0, WORDS)] }],
+  ['joined, n = 0: TXID and LEFT', true, { src: JOINED, state: { b: ZERO32, c: Z(4) }, inputs: { x: X10, n: 0 }, outs: (v) => [THIS(v, { b: [...PREV], c: X10.slice(0, 4) }, JOINED)] }],
+  ['joined, n = 2: TXID and RIGHT', true, { src: JOINED, state: { b: ZERO32, c: Z(4) }, inputs: { x: X10, n: 2 }, outs: (v) => [THIS(v, { b: [...PREV], c: X10.slice(-4) }, JOINED)] }],
+  ['joined, n = 1: a hash of 20 bytes for b, the output made to fit', false,
+    fit(JOINED, { b: ZERO32, c: Z(4) }, { x: X10, n: 1 }, { b: ZERO32, c: X10.slice(0, 4) }, 'b', hash160(X10))],
+  ['a sure width not the field\'s, the output made to fit', false, fit(LOOSE, { c: Z(4) }, { x: X10 }, { c: Z(4) }, 'c', X10.slice(0, 3))],
+  ['k = x, x of 32 bytes, the output made to fit', false, fit(R1, { k: B2 }, { x: Z(32) }, { k: B2 }, 'k', Z(32))],
+  ['NUM2BIN to a $ field, b zero', true, { src: RAW, state: { b: ZERO32, n: 0 }, outs: (v) => [THIS(v, { b: ZERO32, n: 1 }, RAW)] }],
+  ['NUM2BIN to a $ field, b not zero', false, { src: RAW, state: { b: Z(31).concat(1), n: 0 }, outs: (v) => [THIS(v, { b: ZERO32, n: 1 }, RAW)] }],
+  ['a FOR\'s trips, n = 7', true, { src: FLOW, state: { c: Z(4), k: Z(3) }, inputs: { n: 7 }, outs: (v) => [THIS(v, { c: [0, 1, 2, 3], k: [7, 0, 0] }, FLOW)] }],
+  ['a FOR\'s trips, c one trip short', false, { src: FLOW, state: { c: Z(4), k: Z(3) }, inputs: { n: 7 }, outs: (v) => [THIS(v, { c: [0, 1, 2, 4], k: [7, 0, 0] }, FLOW)] }],
+  ['a field set in an arm and from a CAT', true, { src: SET, state: SET0, inputs: { x: [9, 8, 7] },
+    outs: (v) => [THIS(v, { b: [...PREV], k: SETK, n: 2 }, SET), THIS(v, { b: ZERO32, k: SETK, n: 1 }, SET)] }],
+  ['a field set from a CAT, x empty: LEFT(x, 1) fails', false, { src: SET, state: SET0, inputs: { x: [] },
+    outs: (v) => [THIS(v, { b: [...PREV], k: SET0.k, n: 2 }, SET), THIS(v, SET0, SET)] }],
+]
+for (const [what, want, o] of WSPENDS) {
   built.push({ what: `1.3 beta: ${what}`, want, ...spendOf(v13, o) })
   built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
 }
@@ -558,7 +650,8 @@ console.log(`\n${fail === 0 ? '✅' : '⚠'}  ${pass} passed, ${fail} failed   [
   `${threadSame} with VERSION SV 1 the same; ${swapped} of ${ROUND.length * 2} covenants their state as 1.3 beta pushes it, then ` +
   `1.4 beta's frame, and smaller by at least the frame; ${readSame} read as ` +
   `1.3 beta reads its own, ${readBack} readings, mainnet and thread, compiled again to their bytes; ${joinsRead} of 6 covenants ` +
-  `whose IF arms end alike read back; ${SWEEP} programs made at random, ${sweepShrunk} smaller than 1.3 beta compiles them ` +
+  `whose IF arms end alike read back; ${widthsSized} of ${WIDTHS.length} covenants with the width checks they should have, ` +
+  `${widthsRead} of ${WIDTHS.length * 2} read back, mainnet and thread; ${SWEEP} programs made at random, ${sweepShrunk} smaller than 1.3 beta compiles them ` +
   `(${sweep13} bytes to ${sweep14}); ${spendsRight} of ${built.length} mainnet ` +
   `spends judged as they should be by both judges, 1.4 beta's after ${(tries14 / built14).toFixed(1)} tries each; the frame alone ` +
   `on ${FRAMES} spends, ${fitting} fitting, every S low, and ${edgesRight} of ${EDGES.length} digests at the edges judged by digestFits and both judges alike; ` +
