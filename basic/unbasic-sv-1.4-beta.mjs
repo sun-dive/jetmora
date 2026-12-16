@@ -8,7 +8,9 @@
  * left where the script pushes them, and OUTPUT n = THIS from the script code's slices (LEFT, SUBSTR, RIGHT) and fields.
  * A field's kind, % or $, is how an output writes it (NUM2BIN to its width, or bytes whose width is checked); else how
  * the program reads it: as bytes, $; as a number, or by the BIN2NUM the compiler gives a % field read as bytes, %. A
- * number INPUT is one whose width is checked as at most, and the BIN2NUM it is given where read as bytes goes too.
+ * number INPUT is one whose width is checked as at most, and the BIN2NUM it is given where read as bytes goes too. The
+ * compiler moves a value where it is read for the last time: one moved above a value worked out after it is named
+ * where it moves (`moves`), so the reading works it out first, as the script does.
  *
  * 1.3 beta, as it began from 1.2 beta (unbasic-sv-1.2-beta.mjs): every script 1.2 beta reads, 1.3 beta reads the same.
  * What it adds is what
@@ -159,7 +161,9 @@ function plainLine(ch) {
  *           input it names itself,
  *         idioms?: runs of opcodes that have a name, supplied by the caller,
  *         protect?: names an IF's arms never reuse for a value they both reach: a fresh name is made instead,
- *         marks?: when an inner IF's declarations go in above the outer IFs, move those IFs' marks down with them }
+ *         marks?: when an inner IF's declarations go in above the outer IFs, move those IFs' marks down with them,
+ *         moves?: a value moved (SWAP, ROT, ROLL) above one worked out after it is named where it moves, as a covenant
+ *           basic-sv-1.4-beta.mjs compiles moves a value where it is read for the last time }
  * → { lines, stack: what is left, as expressions, inputs: the names given to what it reads from below, bottom first,
  *     warnings, listedFrom?: the opcode from which it is a plain listing }
  */
@@ -303,15 +307,17 @@ function read(chunks, opts, extra, last) {
       if (c >= OP.OP_1 && c <= OP.OP_16) { st.push(atom(String(c - OP.OP_1 + 1))); continue }
       if (c === OP.OP_1NEGATE) { st.push(atom('-1')); continue }
 
-      // the shuffles move expressions rather than compute anything
+      // the shuffles move expressions rather than compute anything; with `moves`, one moved above another worked out
+      // after it is named where it moves, so it is worked out first, as the script works it out
+      const passed = (v, over) => (opts.moves && !v.simple && over.some((x) => !x.simple) ? materialise(v) : v)
       if (c === OP.OP_DUP) { const v = materialise(pop()); st.push(v, v); continue }
       if (c === OP.OP_DROP) { pop(); continue }
       if (c === OP.OP_2DROP) { pop(); pop(); continue }
       if (c === OP.OP_NIP) { const t = pop(); pop(); st.push(t); continue }
-      if (c === OP.OP_SWAP) { const b2 = pop(), a2 = pop(); st.push(b2, a2); continue }
+      if (c === OP.OP_SWAP) { const b2 = pop(), a2 = pop(); st.push(b2, passed(a2, [b2])); continue }
       if (c === OP.OP_OVER) { const b2 = pop(), a2 = materialise(pop()); st.push(a2, b2, a2); continue }
       if (c === OP.OP_TUCK) { const b2 = materialise(pop()), a2 = pop(); st.push(b2, a2, b2); continue }
-      if (c === OP.OP_ROT) { const c3 = pop(), b3 = pop(), a3 = pop(); st.push(b3, c3, a3); continue }
+      if (c === OP.OP_ROT) { const c3 = pop(), b3 = pop(), a3 = pop(); st.push(b3, c3, passed(a3, [b3, c3])); continue }
       if (c === OP.OP_2DUP) {
         const b2 = materialise(pop()), a2 = materialise(pop()); st.push(a2, b2, a2, b2); continue
       }
@@ -341,7 +347,7 @@ function read(chunks, opts, extra, last) {
         if (st.slice(st.length - 1 - n).some((v) => v.marker !== undefined)) throw below(st.find((v) => v.marker !== undefined).marker)
         const idx = st.length - 1 - n
         if (c === OP.OP_PICK) { const v = materialise(st[idx]); st[idx] = v; st.push(v) }
-        else st.push(st.splice(idx, 1)[0])
+        else { const v = st.splice(idx, 1)[0]; st.push(passed(v, st.slice(idx))) }
         continue
       }
 
@@ -757,7 +763,7 @@ export function readCovenant(script, names = {}) {
   const fieldAt = []
   for (let at = scriptCodeVarIntSize(length) + (thread ? SV1_DECLARATION.length : 0) + 1, k = 0; k < fields.length; at += fields[k].width + 1, k++) fieldAt.push(at)
   const protect = ['spenderOutputs', ...after.filter(n => n !== 'OUTS')]
-  const run = (unlock) => unbasic(body, { stack: [...unlock, 'spenderOutputs', ...after], protect: [...protect, ...unlock], marks: true })
+  const run = (unlock) => unbasic(body, { stack: [...unlock, 'spenderOutputs', ...after], protect: [...protect, ...unlock], marks: true, moves: true })
 
   // how many pushes the spend makes below its outputs: as many as the program reads from below what is named; then
   // read with that many named, in0 the deepest

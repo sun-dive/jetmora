@@ -16,6 +16,12 @@
 //             fits), judged by both judges (tools/spend-sv.mjs, and basic/test/spend-sv.php under php -n): the same
 //             verdicts. A 1.4 beta spend whose digest does not fit, and one whose preimage is not its own though its
 //             digest fits, refused
+//   arms      covenants whose IF arms end alike in each way the compiler has: a value an inner IF gives that the outer
+//             keeps under its arms, one assigned and never read, an IF in a FOR, an empty arm, two values given in
+//             opposite orders; each read back, mainnet and thread, and spent as above
+//   sweep     programs made at random (seeded): nested IFs, an IF in a FOR, names given anew in arms; each smaller than
+//             1.3 beta compiles it, and spent as above with the values its BASIC gives, worked out here, and with one
+//             byte of them changed
 //   frame     the mainnet frame alone on many spends: one whose digest fits taken, every other refused, and every
 //             signature it writes has a low S
 //   reads     the preimage read for every need, in either order, mainnet and thread, on a real preimage: each name
@@ -288,6 +294,108 @@ for (const [what, want, o] of OTHERS) {
   built.push({ what: `1.3 beta: ${what}`, want, ...spendOf(v13, o) })
   built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
 }
+
+// ── IF arms that end alike: a value an inner IF gives that the outer keeps under its arms (x), one assigned and never
+// read (u), an IF in a FOR, an empty arm, two values the arms give in opposite orders ──────────────────────────────────
+const J1 = 'DIM n%4\nINPUT a%2, b%2\nx = a\ny = b\nIF a > 2 THEN\n  IF b > 2 THEN x = x + b ELSE y = y + 1\n  VERIFY x > y\nELSE\n  y = 0\nEND IF\nOUTPUT 0 = THIS WITH n = n + y\n'
+const J2 = 'DIM n%4\nINPUT a%2\nt = 0\nu = 0\nFOR i = 1 TO 3\n  IF a > i THEN t = t + i\nNEXT i\nIF a = 0 THEN u = 5\nIF a > 2 THEN\nELSE\n  t = t + 10\nEND IF\nOUTPUT 0 = THIS WITH n = n + t\n'
+const J3 = 'DIM n%4\nINPUT a%2\np = 1\nq = 2\nIF a > 1 THEN\n  q = a + 1\n  p = a\nELSE\n  p = 2\n  q = 3\nEND IF\nOUTPUT 0 = THIS WITH n = n + p * 10 + q\n'
+const JOINS = [
+  ['x kept under the outer IF, a = 3, b = 3', true, { src: J1, state: { n: 1 }, inputs: { a: 3, b: 3 }, outs: (v) => [THIS(v, { n: 4 }, J1)] }],
+  ['x kept under the outer IF, a = 3, b = 1', true, { src: J1, state: { n: 1 }, inputs: { a: 3, b: 1 }, outs: (v) => [THIS(v, { n: 3 }, J1)] }],
+  ['x kept under the outer IF, a = 1', true, { src: J1, state: { n: 1 }, inputs: { a: 1, b: 9 }, outs: (v) => [THIS(v, { n: 1 }, J1)] }],
+  ['x kept under the outer IF, a = 3, b = 2: x > y fails', false, { src: J1, state: { n: 1 }, inputs: { a: 3, b: 2 }, outs: (v) => [THIS(v, { n: 4 }, J1)] }],
+  ['x kept under the outer IF, the sum wrong', false, { src: J1, state: { n: 1 }, inputs: { a: 3, b: 3 }, outs: (v) => [THIS(v, { n: 3 }, J1)] }],
+  ['an IF in a FOR, a = 0', true, { src: J2, state: { n: 1 }, inputs: { a: 0 }, outs: (v) => [THIS(v, { n: 11 }, J2)] }],
+  ['an IF in a FOR, a = 2', true, { src: J2, state: { n: 1 }, inputs: { a: 2 }, outs: (v) => [THIS(v, { n: 12 }, J2)] }],
+  ['an IF in a FOR, a = 5', true, { src: J2, state: { n: 1 }, inputs: { a: 5 }, outs: (v) => [THIS(v, { n: 7 }, J2)] }],
+  ['an IF in a FOR, a = 5, the sum wrong', false, { src: J2, state: { n: 1 }, inputs: { a: 5 }, outs: (v) => [THIS(v, { n: 17 }, J2)] }],
+  ['p and q in opposite orders, a = 5', true, { src: J3, state: { n: 1 }, inputs: { a: 5 }, outs: (v) => [THIS(v, { n: 57 }, J3)] }],
+  ['p and q in opposite orders, a = 1', true, { src: J3, state: { n: 1 }, inputs: { a: 1 }, outs: (v) => [THIS(v, { n: 24 }, J3)] }],
+  ['p and q in opposite orders, a = 5, p and q swapped', false, { src: J3, state: { n: 1 }, inputs: { a: 5 }, outs: (v) => [THIS(v, { n: 66 }, J3)] }],
+]
+let joinsRead = 0
+for (const src of [J1, J2, J3]) {
+  for (const s of [src, 'VERSION SV 1\n' + src]) {
+    const r = reader.readCovenant(v14.compileCovenant(s, { state: { n: 1 } }).script)
+    check(r.text != null && r.listedFrom === undefined, `${JSON.stringify(s.slice(0, 50))}: not read back: ${r.why}`)
+    if (r.text != null) joinsRead++
+  }
+}
+for (const [what, want, o] of JOINS) {
+  built.push({ what: `1.3 beta: ${what}`, want, ...spendOf(v13, o) })
+  built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
+}
+
+// ── a sweep of programs made at random (seeded): nested IFs, an IF in a FOR, names given anew in arms, VERIFYs in
+// them; each spent with the values its BASIC gives, worked out here, and with one byte of them changed ──────────────
+let seed = 7
+const rnd = (n) => { seed = (seed * 48271) % 2147483647; return seed % n }
+const VARS = ['x', 'y', 'z', 'w']
+const atomOf = (loop) => rnd(4) === 0 ? String(rnd(9)) : loop && rnd(5) === 0 ? 'i' : ['a', 'b', 'c', ...VARS][rnd(7)]
+const exOf = (d, loop) => d === 0 || rnd(3) === 0 ? atomOf(loop) : `(${exOf(d - 1, loop)} ${rnd(3) ? '+' : '-'} ${exOf(d - 1, loop)})`
+const condOf = (loop) => {
+  const one = () => `${exOf(1, loop)} ${['<', '>', '=', '<>', '<=', '>='][rnd(6)]} ${exOf(1, loop)}`
+  return rnd(4) ? one() : `${one()} ${rnd(2) ? 'AND' : 'OR'} ${one()}`
+}
+function blockOf(depth, n, loop) {
+  const out = [], pad = (ss) => ss.map(s => '  ' + s)
+  for (let k = 0; k < n; k++) {
+    const r = rnd(10)
+    if (r < 5 || depth >= 3) out.push(`${VARS[rnd(4)]} = ${exOf(2, loop)}`)
+    else if (r === 5) { const e = exOf(1, loop); out.push(`VERIFY ${e} + 1 > ${e}`) }
+    else if (r < 9 || loop || depth > 0) {
+      out.push(`IF ${condOf(loop)} THEN`, ...pad(blockOf(depth + 1, rnd(4), loop)))
+      if (rnd(2)) out.push('ELSE', ...pad(blockOf(depth + 1, rnd(3), loop)))
+      out.push('END IF')
+    } else out.push('FOR i = 1 TO 2', ...pad(blockOf(depth + 1, 1 + rnd(2), true)), 'NEXT i')
+  }
+  return out
+}
+/** The BASIC's own values, worked out here: + and - on whole numbers, a test 1 or 0, an IF's arm by its test. */
+function evalBasic(ss, env) {
+  const ev = (e) => {
+    if (e.t === 'num') return BigInt(e.v)
+    if (e.t === 'var') return env[e.v]
+    const l = ev(e.l), r = ev(e.r)
+    return { '+': l + r, '-': l - r, '=': BigInt(l === r), '<>': BigInt(l !== r), '<': BigInt(l < r), '>': BigInt(l > r),
+      '<=': BigInt(l <= r), '>=': BigInt(l >= r), AND: BigInt(l !== 0n && r !== 0n), OR: BigInt(l !== 0n || r !== 0n) }[e.op]
+  }
+  for (const s of ss) {
+    if (s.t === 'let') env[s.name] = ev(s.e)
+    else if (s.t === 'verify' && ev(s.e) === 0n) throw new Error('a VERIFY the sweep makes failed')
+    else if (s.t === 'if') evalBasic(ev(s.cond) !== 0n ? s.then : s.else, env)
+    else if (s.t === 'for') { for (let i = ev(s.from); i <= ev(s.to); i++) { env[s.name] = i; evalBasic(s.body, env) } delete env[s.name] }
+  }
+}
+const SWEEP = 60
+const once = new Map()
+/** Each version compiles each program and state once, however many spends ask */
+const memo = (v) => ({ ...v, compileCovenant: (src, env) => {
+  const k = `${v.BASIC_SV_VERSION}\n${src}\n${JSON.stringify(env.state)}`
+  if (!once.has(k)) once.set(k, v.compileCovenant(src, env))
+  return once.get(k)
+} })
+const m13 = memo(v13), m14 = memo(v14)
+let sweepShrunk = 0, sweep13 = 0, sweep14 = 0
+for (let p = 0; p < SWEEP; p++) {
+  const body = ['x = a', 'y = b + 1', 'z = c', 'w = 0', ...blockOf(0, 3 + rnd(4), false)].join('\n')
+  const src = `DIM n%4\nINPUT a%2, b%2, c%2, k$16\n${body}\nVERIFY SAMEBYTES(CAT(CAT(NUM2BIN(x, 4), NUM2BIN(y, 4)), CAT(NUM2BIN(z, 4), NUM2BIN(w, 4))), k)\nOUTPUT 0 = THIS\n`
+  const env = { a: BigInt(rnd(20)), b: BigInt(rnd(20)), c: BigInt(rnd(20)) }
+  evalBasic(v14.parseBasic(body + '\n', true), env)
+  const k = VARS.flatMap(nm => v14.fixedField(Number(env[nm]), 4))
+  const inputs = { a: Number(env.a), b: Number(env.b), c: Number(env.c), k }
+  sweep13 += m13.compileCovenant(src, { state: { n: 1 } }).script.length
+  sweep14 += m14.compileCovenant(src, { state: { n: 1 } }).script.length
+  if (m14.compileCovenant(src, { state: { n: 1 } }).script.length < m13.compileCovenant(src, { state: { n: 1 } }).script.length) sweepShrunk++
+  for (const [right, kk] of [[true, k], [false, [...k.slice(0, 15), k[15] ^ 1]]]) {
+    const o = { src, state: { n: 1 }, inputs: { ...inputs, k: kk }, outs: (v) => [THIS(v, { n: 1 }, src)] }
+    const what = `sweep program ${p} (${right ? 'its values' : 'one byte changed'}):\n${src}`
+    built.push({ what: `1.3 beta: ${what}`, want: right, ...spendOf(m13, o) })
+    built.push({ what: `1.4 beta: ${what}`, want: right, ...spendOf(m14, o) })
+  }
+}
+check(sweepShrunk === SWEEP, `${SWEEP - sweepShrunk} of the sweep's programs no smaller than 1.3 beta compiles them`)
 built.push({ what: '1.4 beta: replicate, its digest left as one that does not fit', want: false, ...spendOf(v14, SPENDS[3][2], { fit: false }) })
 built.push({ what: '1.4 beta: replicate, a preimage not its own whose digest fits', want: false, ...spendOf(v14, SPENDS[3][2], { own: false }) })
 const phpSpends = JSON.parse(execFileSync('php', ['-n', SPEND_PHP, 'judge'], { maxBuffer: 1 << 28,
@@ -449,7 +557,9 @@ console.log(`\n${fail === 0 ? '✅' : '⚠'}  ${pass} passed, ${fail} failed   [
   `${calls} corpus programs, ${corpusSame} compiled as 1.3 beta compiles them and ${refusedSame} refused in the same words, ` +
   `${threadSame} with VERSION SV 1 the same; ${swapped} of ${ROUND.length * 2} covenants their state as 1.3 beta pushes it, then ` +
   `1.4 beta's frame, and smaller by at least the frame; ${readSame} read as ` +
-  `1.3 beta reads its own, ${readBack} readings, mainnet and thread, compiled again to their bytes; ${spendsRight} of ${built.length} mainnet ` +
+  `1.3 beta reads its own, ${readBack} readings, mainnet and thread, compiled again to their bytes; ${joinsRead} of 6 covenants ` +
+  `whose IF arms end alike read back; ${SWEEP} programs made at random, ${sweepShrunk} smaller than 1.3 beta compiles them ` +
+  `(${sweep13} bytes to ${sweep14}); ${spendsRight} of ${built.length} mainnet ` +
   `spends judged as they should be by both judges, 1.4 beta's after ${(tries14 / built14).toFixed(1)} tries each; the frame alone ` +
   `on ${FRAMES} spends, ${fitting} fitting, every S low, and ${edgesRight} of ${EDGES.length} digests at the edges judged by digestFits and both judges alike; ` +
   `the preimage read ${readsRight} of ${readsTried} ways as it should be; ${ticksRight} of ${TICKS.length} ticks judged as they should be by both judges]`)

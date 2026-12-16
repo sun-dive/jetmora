@@ -25,10 +25,16 @@
  *   - a version 2 spend's rules: the covenant ends with its outputs' check on top, the items under it left; a number
  *     INPUT is read where the spend pushes it, as a % field is, BIN2NUM only where a word reads its bytes, its width
  *     still checked
+ *   - a value moved, not copied, where the program reads it for the last time (ROLL, SWAP, ROT, or on top no opcode);
+ *     an IF's arms end alike without the alt stack: the values the IF gives come up before its test, what lies under
+ *     them stays where it is in both arms, and each arm ends with those values above it in one order, what else it
+ *     left dropped. Then SWAP SWAP, DUP DROP and OVER DROP go, OVER OVER is 2DUP, and an empty arm goes (ELSE ENDIF as
+ *     ENDIF, IF ELSE as NOTIF)
  *   - OUTPUT n = THIS: the script code (LEFT, SUBSTR and RIGHT of it), the fields the output writes put in, and each
  *     other run of it taken from the script code or written field by field, whichever looks fewer bytes. The script
- *     code's length is in the script, so a covenant is built until its length holds still. It is built three ways, the
- *     smallest kept: each run as it looks cheapest, every run it can from the script code, or every field written
+ *     code's length is in the script, so a covenant is built until its length holds still. THIS is written three ways,
+ *     each run as it looks cheapest, every run it can from the script code, or every field written, each with the
+ *     preimage read in either order: of the six builds, the smallest is kept
  *
  * 1.3 beta, as it began from 1.2 beta (basic-sv-1.2-beta.mjs): for every program 1.2 beta compiles it gives 1.2 beta's
  * bytes. What it adds is the target, chosen before compiling, by the program's own first line:
@@ -198,6 +204,32 @@ export function smaller(ops) {
     out.push(c)
   }
   return out
+}
+
+/**
+ * A covenant's program after `smaller`, with fewer moves: SWAP SWAP, DUP DROP and OVER DROP, which do nothing, gone;
+ * OVER OVER as 2DUP; an empty ELSE arm gone (ELSE ENDIF as ENDIF), and an empty IF arm turned to the other's test (IF
+ * ELSE as NOTIF, NOTIF ELSE as IF). Each change leaves the stack as before; it runs until nothing changes.
+ */
+function fewerMoves(ops) {
+  const RUNS = [
+    [[OP.OP_SWAP, OP.OP_SWAP], []], [[OP.OP_DUP, OP.OP_DROP], []], [[OP.OP_OVER, OP.OP_DROP], []],
+    [[OP.OP_OVER, OP.OP_OVER], [OP.OP_2DUP]], [[OP.OP_ELSE, OP.OP_ENDIF], [OP.OP_ENDIF]],
+    [[OP.OP_IF, OP.OP_ELSE], [OP.OP_NOTIF]], [[OP.OP_NOTIF, OP.OP_ELSE], [OP.OP_IF]],
+  ]
+  for (let changed = true; changed;) {
+    changed = false
+    const out = []
+    for (let i = 0; i < ops.length; i++) {
+      const run = RUNS.find(([from]) => from.every((code, k) => ops[i + k] && !ops[i + k].data && ops[i + k].op === code))
+      if (!run) { out.push(ops[i]); continue }
+      out.push(...run[1].map(op))
+      i += run[0].length - 1
+      changed = true
+    }
+    ops = out
+  }
+  return ops
 }
 
 /**
@@ -601,13 +633,24 @@ const WORD2 = {
   SAMEBYTES: OP.OP_EQUAL, CHECKSIG: OP.OP_CHECKSIG,
 }
 
-/** Compile statements onto `a`, a stack model that already exists. */
-function emitProgram(prog, a, consts, maxOps) {
+/**
+ * Compile statements onto `a`, a stack model that already exists. `moves` (a covenant's program): a value read for
+ * the last time is moved (ROLL) rather than copied, and an IF's arms end alike without the alt stack (`branch`).
+ */
+function emitProgram(prog, a, consts, maxOps, moves = false) {
   const assigned = []
   /** FOR counters: inside their body a compile-time constant, never a stack slot. */
   const loopVars = new Map()
   let unrolled = 0
   let branchDepth = 0
+  /** With `moves`: the slots below this index lie under the open IF's arms, and stay where they are. */
+  let floor = 0
+  /** The names the stack holds when the program begins. */
+  const initial = new Set(a.st)
+  // each read its own object, as one expression may stand in two places (a value and its width check)
+  const tree = (x) => Array.isArray(x) ? x.map(tree)
+    : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, tree(v)])) : x
+  if (moves) { prog = tree(prog); live(prog, new Set(), false) }
 
   /** trunc(x·y / 2^32) */
   const fmul = () => { a.o(OP.OP_MUL, 2, ['_p']); a.num(BASIC_S); a.o(OP.OP_DIV, 2, ['_q']) }
@@ -693,6 +736,8 @@ function emitProgram(prog, a, consts, maxOps) {
         if ((e.v === 'VER' || e.v === 'DEPTH') && !a.st.includes(e.v)) {
           a.o(e.v === 'VER' ? OP.OP_VER : OP.OP_DEPTH, 0, ['_t']); return
         }
+        // its last read moves it, unless it lies under the open IF's arms
+        if (moves && e.last && a.st.lastIndexOf(e.v) >= floor) { a.roll(e.v, '_t'); return }
         a.pick(e.v, '_t')
         return
       }
@@ -799,6 +844,140 @@ function emitProgram(prog, a, consts, maxOps) {
     }
   }
 
+  // ── `moves`: each value moved where it is read for the last time ──
+  /** The names an expression reads, in the order emit() reads them (`^` is worked out here, so reads none). */
+  function readsOf(e, out = []) {
+    if (!e) return out
+    if (e.t === 'var') out.push(e)
+    else if (e.t === 'neg') readsOf(e.e, out)
+    else if (e.t === 'bin') { if (e.op !== '^') { readsOf(e.l, out); readsOf(e.r, out) } }
+    else if (e.t === 'call') e.a.forEach(x => readsOf(x, out))
+    else if (e.t === 'multisig') { e.sigs.forEach(x => readsOf(x, out)); e.keys.forEach(x => readsOf(x, out)) }
+    return out
+  }
+  /** Every name statements read or assign. */
+  function namesUsed(ss, into) {
+    for (const s of ss) {
+      if (s.t === 'let') into.add(s.name)
+      if (s.t === 'split') { into.add(s.left); into.add(s.right) }
+      for (const e of [s.e, s.of, s.at, s.cond]) readsOf(e).forEach(r => into.add(r.v))
+      if (s.t === 'if') { namesUsed(s.then, into); namesUsed(s.else, into) }
+      if (s.t === 'for') namesUsed(s.body, into)
+    }
+    return into
+  }
+  /**
+   * Statements read backwards from what is read after them (`after`): a read after which no path reads that value
+   * again is marked `last`; an IF is given what is read after it (`after`) and what its arms read before they assign
+   * (`into`). In a FOR's body, which runs once a trip, no read is the last, and all it uses is read after it.
+   * → what the statements read before they assign
+   */
+  function live(ss, after, loop) {
+    let L = new Set(after)
+    const mark = (reads) => {
+      const seen = new Set()
+      for (let i = reads.length - 1; i >= 0; i--) {
+        if (!loop && !seen.has(reads[i].v) && !L.has(reads[i].v)) reads[i].last = true
+        seen.add(reads[i].v)
+      }
+      reads.forEach(r => L.add(r.v))
+    }
+    for (let k = ss.length - 1; k >= 0; k--) {
+      const s = ss[k]
+      if (s.t === 'let') { L.delete(s.name); mark(readsOf(s.e)) }
+      else if (s.t === 'split') { L.delete(s.left); L.delete(s.right); mark([...readsOf(s.of), ...readsOf(s.at)]) }
+      else if (s.t === 'verify') mark(readsOf(s.e))
+      else if (s.t === 'if') {
+        s.after = new Set(L)
+        s.into = new Set([...live(s.then, L, loop), ...live(s.else, L, loop)])
+        L = new Set(s.into)
+        mark(readsOf(s.cond))
+      } else if (s.t === 'for') {
+        const used = namesUsed(s.body, new Set())
+        live(s.body, new Set([...L, ...used]), true)
+        L = new Set([...L, ...used])
+      }
+    }
+    return L
+  }
+
+  /** A name assigned anew: its slot before goes (NIP when just below), unless it lies under the open IF's arms. */
+  function settle(name) {
+    const now = a.st.lastIndexOf(name)
+    const old = now > 0 ? a.st.lastIndexOf(name, now - 1) : -1
+    if (old < floor) return
+    const d = a.st.length - 1 - old
+    if (d === 1) { a.raw(op(OP.OP_NIP), 0, []); a.st.splice(old, 1); return }
+    a.raw(PN(d), 0, ['_d']); a.raw(op(OP.OP_ROLL), 1, []); a.st.splice(old, 1); a.st.push('_stale')
+    a.o(OP.OP_DROP, 1, [])
+  }
+
+  /**
+   * An IF whose arms end alike without the alt stack. The values it gives (names an arm assigns and that are read
+   * after it) whose slots are free and which an arm reads first come up, in their order, before the condition; what
+   * lies under them then stays where it is in both arms, the floor. Each arm ends with the values it gives above the
+   * floor, those in that order, then the rest (`arrange`).
+   */
+  function branch(s) {
+    const names = new Set()
+    assignedBy(s.then, names); assignedBy(s.else, names)
+    // given a value before: its slot may be gone, moved where it was last read, when no arm reads it before assigning
+    for (const n of names) {
+      if (!a.st.includes(n) && !initial.has(n) && !assigned.includes(n)) {
+        throw new Error(`BASIC: ${n} is assigned inside an IF but does not exist before it - ` +
+          'give it a value first, or both arms have nothing to agree about')
+      }
+    }
+    const at = (n) => a.st.lastIndexOf(n)
+    const given = [...names].filter(n => s.after.has(n))
+    const up = given.filter(n => at(n) >= floor && s.into.has(n)).sort((x, y) => at(x) - at(y))
+    let j = up.length
+    while (j > 0 && !up.slice(0, j).every((n, t) => a.st[a.st.length - j + t] === n)) j--
+    for (const n of up.slice(j)) a.roll(n, n)
+    emit(s.cond)
+    a.o(OP.OP_IF, 1, [])
+    const entry = a.st.slice(), outer = floor
+    floor = a.st.length - up.length
+    const ends = [...up, ...given.filter(n => !up.includes(n))]
+    run(s.then)
+    arrange(ends)
+    a.raw(op(OP.OP_ELSE), 0, [])
+    const thenEnd = a.st.slice()
+    a.st = entry.slice()
+    run(s.else)
+    arrange(ends)
+    a.raw(op(OP.OP_ENDIF), 0, [])
+    if (thenEnd.join('\n') !== a.st.join('\n')) {
+      throw new Error('BASIC: an IF\'s arms end with different stacks - a fault in this compiler\n  if  : ' +
+        thenEnd.join(',') + '\n  else: ' + a.st.join(','))
+    }
+    floor = outer
+    for (const n of names) if (!assigned.includes(n)) assigned.push(n)
+  }
+  /**
+   * An arm's end: above the floor, the values `ends` names in that order, each moved there, or copied from under the
+   * floor where this arm did not assign it; whatever else is above the floor dropped first, the shallowest first.
+   */
+  function arrange(ends) {
+    const kept = (i) => ends.includes(a.st[i]) && a.st.lastIndexOf(a.st[i]) === i
+    for (;;) {
+      let i = a.st.length - 1
+      while (i >= floor && kept(i)) i--
+      if (i < floor) break
+      const d = a.st.length - 1 - i
+      if (d === 0 && i - 1 >= floor && !kept(i - 1)) a.o(OP.OP_2DROP, 2, [])
+      else if (d === 0) a.o(OP.OP_DROP, 1, [])
+      else if (d === 1) { a.raw(op(OP.OP_NIP), 0, []); a.st.splice(i, 1) }
+      else { a.raw(PN(d), 0, ['_d']); a.raw(op(OP.OP_ROLL), 1, []); a.st.splice(i, 1); a.st.push('_dead'); a.o(OP.OP_DROP, 1, []) }
+    }
+    let p = 0
+    while (p < ends.length && a.st[floor + p] === ends[p]) p++
+    for (const n of ends.slice(p)) {
+      if (a.st.lastIndexOf(n) >= floor) a.roll(n, n)
+      else a.pick(n, n)
+    }
+  }
+
   function run(ss) {
     for (const s of ss) {
       if (s.t === 'let') {
@@ -811,7 +990,7 @@ function emitProgram(prog, a, consts, maxOps) {
         }
         emit(s.e)
         a.rename(s.name)
-        coalesce(s.name)
+        if (moves) settle(s.name); else coalesce(s.name)
         if (!assigned.includes(s.name)) assigned.push(s.name)
         continue
       }
@@ -820,7 +999,7 @@ function emitProgram(prog, a, consts, maxOps) {
       if (s.t === 'split') {
         emit(s.of); emit(s.at)
         a.o(OP.OP_SPLIT, 2, [s.left, s.right])
-        coalesce(s.left); coalesce(s.right)
+        if (moves) { settle(s.left); settle(s.right) } else { coalesce(s.left); coalesce(s.right) }
         for (const n of [s.left, s.right]) if (!assigned.includes(n)) assigned.push(n)
         continue
       }
@@ -829,6 +1008,7 @@ function emitProgram(prog, a, consts, maxOps) {
         throw new Error('BASIC: every DIM must come before the first statement that runs - the layout is ' +
           'fixed before anything can read it, because the offsets it sets are baked into the script')
       }
+      if (moves && s.t === 'if') { branch(s); continue }
       // the branch: both arms return the union of what either assigns, in one order, so the stack agrees after
       const names = new Set()
       assignedBy(s.then, names); assignedBy(s.else, names)
@@ -1118,7 +1298,8 @@ export function compileState(src, env) {
 //   the frame    OP_PUSH_TX checks the preimage the spend pushed; then the frame reads from it what the program
 //                needs: the outputs' hash, the spent output's value and, where a word needs them, the lock time,
 //                the sequence and TXID; then the script code, peeled into PRE, the fields and SUF
-//   the program  its INPUTs checked and bound, then its statements
+//   the program  its INPUTs checked and bound, then its statements, each value moved where it is read for the last
+//                time, an IF's arms ending alike without the alt stack (emitProgram's `moves`)
 //   the bind     HASH256 of the outputs it stated, then the spender's own, against the outputs' hash: that result on
 //                top, ending the script, the items under it left (a version 2 spend may leave any)
 //
@@ -1631,8 +1812,8 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, m
   const bind = { t: 'let', name: '_ok', e: C('SAMEBYTES', C('HASH256', C('CAT', V('_outs'), V('_spender'))), V('_ho')) }
   // the program in fewer bytes; the frame before it as pushTxVerifyOps writes it, so the reader finds it
   const programFrom = a.ops.length
-  const r = emitProgram([...pre, ...low.body, bind], a, env.consts ?? {}, env.maxOps ?? 500_000)
-  a.ops.splice(programFrom, a.ops.length - programFrom, ...smaller(a.ops.slice(programFrom)))
+  const r = emitProgram([...pre, ...low.body, bind], a, env.consts ?? {}, env.maxOps ?? 500_000, true)
+  a.ops.splice(programFrom, a.ops.length - programFrom, ...fewerMoves(smaller(a.ops.slice(programFrom))))
   const head = target === 'thread' ? DECLARATION_CHUNKS : []
   return { ops: [...head, ...a.ops], layout, inputs, signed: low.need.sig, assigned: r.assigned, unrolled: r.unrolled, target }
 }
