@@ -13,7 +13,10 @@
  * whose width is sure is the program's own, and stays. A
  * number INPUT is one whose width is checked as at most, and the BIN2NUM it is given where read as bytes goes too. The
  * compiler moves a value where it is read for the last time: one moved above a value worked out after it is named
- * where it moves (`moves`), so the reading works it out first, as the script does.
+ * where it moves (`moves`), so the reading works it out first, as the script does. And it works a value out once and
+ * keeps it: a value the script leaves on the stack and names later (copied, moved, made two by an IF's arms, or left
+ * at the end) is named where the script works it out, a literal a name holds too, so every arm reads the one name
+ * (`origin`); only a name the reading declares for what an IF's arms give is dropped where no path reads it first.
  *
  * 1.3 beta, as it began from 1.2 beta (unbasic-sv-1.2-beta.mjs): every script 1.2 beta reads, 1.3 beta reads the same.
  * What it adds is what
@@ -166,9 +169,13 @@ function plainLine(ch) {
  *         protect?: names an IF's arms never reuse for a value they both reach: a fresh name is made instead,
  *         marks?: when an inner IF's declarations go in above the outer IFs, move those IFs' marks down with them,
  *         moves?: a value moved (SWAP, ROT, ROLL) above one worked out after it is named where it moves, as a covenant
- *           basic-sv-1.4-beta.mjs compiles moves a value where it is read for the last time }
+ *           basic-sv-1.4-beta.mjs compiles moves a value where it is read for the last time,
+ *         origin?: a value the script leaves on the stack, named later (copied, moved, or made two by an IF's arms), is
+ *           named where the script works it out, and every arm reads that name, as a covenant basic-sv-1.4-beta.mjs
+ *           compiles works a value out once and keeps it }
  * → { lines, stack: what is left, as expressions, inputs: the names given to what it reads from below, bottom first,
- *     warnings, listedFrom?: the opcode from which it is a plain listing }
+ *     warnings, listedFrom?: the opcode from which it is a plain listing, joins: the names declared before an IF for
+ *     a value its arms give }
  */
 export function unbasic(chunks, opts = {}) {
   // a jetmora thread's lock: its declaration is the VERSION line, and the rest is read as any script. listedFrom then
@@ -198,14 +205,32 @@ function read(chunks, opts, extra, last) {
     for (const one of s.split('\n')) lines.push('  '.repeat(depth) + one)
   }
   const nextTemp = () => `t${++temps}`
+  const joins = new Set()
 
-  /** A duplicated computation gets a name and a line of its own: the script computes it once. */
+  /**
+   * A duplicated computation gets a name and a line of its own: the script computes it once. With `origin` the line
+   * goes in the place the value has held since the script worked it out, and the value itself becomes the name, so
+   * every stack that holds it, an open IF's other arm too, reads the name.
+   */
   const materialise = (v) => {
-    if (v.simple) return v
+    if (v.simple && !(v.literal && v.place)) return v
     const t = nextTemp()
+    if (v.place) {
+      v.place.text = '  '.repeat(v.place.depth) + `${t} = ${v.txt}`
+      return Object.assign(v, { txt: t, bp: 99, simple: true, literal: false })
+    }
     emit(`${t} = ${v.txt}`)
     return atom(t)
   }
+  // with `origin`, each value worked out and left on the stack holds a place in the reading, where it was worked out;
+  // so does a literal, which a covenant copies only where a name holds it
+  if (opts.origin) {
+    st.push = (...vs) => {
+      for (const v of vs) if ((!v.simple || v.literal) && !v.place) { v.place = { depth }; lines.push(v.place) }
+      return Array.prototype.push.apply(st, vs)
+    }
+  }
+  const literal = (txt) => ({ ...atom(txt), literal: true })
 
   const ifs = []
   const protect = new Set(opts.protect ?? [])
@@ -303,16 +328,18 @@ function read(chunks, opts, extra, last) {
       if (ch.data) {
         const d = ch.data, n = d.length <= 6 ? readScriptNum(d) : null
         const own = n !== null && snum(n).length === d.length && snum(n).every((x, k) => x === d[k])
-        st.push(atom(!d.length ? '0' : own ? String(n) : `&H${HEX(d)}`))
+        st.push(literal(!d.length ? '0' : own ? String(n) : `&H${HEX(d)}`))
         continue
       }
-      if (c === OP.OP_0) { st.push(atom('0')); continue }
-      if (c >= OP.OP_1 && c <= OP.OP_16) { st.push(atom(String(c - OP.OP_1 + 1))); continue }
-      if (c === OP.OP_1NEGATE) { st.push(atom('-1')); continue }
+      if (c === OP.OP_0) { st.push(literal('0')); continue }
+      if (c >= OP.OP_1 && c <= OP.OP_16) { st.push(literal(String(c - OP.OP_1 + 1))); continue }
+      if (c === OP.OP_1NEGATE) { st.push(literal('-1')); continue }
 
       // the shuffles move expressions rather than compute anything; with `moves`, one moved above another worked out
-      // after it is named where it moves, so it is worked out first, as the script works it out
-      const passed = (v, over) => (opts.moves && !v.simple && over.some((x) => !x.simple) ? materialise(v) : v)
+      // after it is named where it moves, so it is worked out first, as the script works it out; with `origin`, any
+      // value moved is named where it was worked out, as only a value a name holds is moved
+      const passed = (v, over) => (opts.origin ? materialise(v)
+        : opts.moves && !v.simple && over.some((x) => !x.simple) ? materialise(v) : v)
       if (c === OP.OP_DUP) { const v = materialise(pop()); st.push(v, v); continue }
       if (c === OP.OP_DROP) { pop(); continue }
       if (c === OP.OP_2DROP) { pop(); pop(); continue }
@@ -501,20 +528,28 @@ function read(chunks, opts, extra, last) {
         const pad = '  '.repeat(depth + 1), pad0 = '  '.repeat(depth)
         const thenIns = [], elseIns = [], preIns = []
         const used = new Set()
-        /** Slot k of each arm made one: the same value, or one variable given in each arm, reusing a name or new. */
-        const matchSlots = (A, B, declared) => {
+        /** A value both arms worked out alike: after the IF, where it holds a place of its own. */
+        const alike = (a2, b2) => (a2 === b2 || !a2.place ? a2 : { ...a2, place: undefined })
+        /**
+         * Slot k of each arm made one: the same value, or one variable given in each arm, reusing a name or new. With
+         * `origin` (`before`, the stack the IF began with), a value from before it that the arms make two is named
+         * where it was worked out, and that name is the variable.
+         */
+        const matchSlots = (A, B, declared, before = null) => {
           const merged = []
           for (let k = 0; k < A.length; k++) {
             const a2 = A[k], b2 = B[k]
-            if (a2.txt === b2.txt) { merged.push(a2); continue }
+            if (a2.txt === b2.txt) { merged.push(alike(a2, b2)); continue }
             if (a2.marker !== undefined || b2.marker !== undefined) throw below(a2.marker ?? b2.marker)
-            const cand = [a2, b2].find(v => v.simple && !/^-?\d+$/.test(v.txt) && !v.txt.startsWith('&H')
+            const was = before && k < before.length && before[k].place && !before[k].simple ? materialise(before[k]) : null
+            const cand = [a2, b2, ...(was ? [was] : [])].find(v => v.simple && !/^-?\d+$/.test(v.txt) && !v.txt.startsWith('&H')
               && f.before.some(q => q.txt === v.txt) && !protect.has(v.txt))
             let t
             if (cand && !used.has(cand.txt)) t = cand.txt
             else {
               t = nextTemp()
               preIns.push(`${t} = ${declared(k)}`)
+              joins.add(t)
             }
             used.add(t)
             // a value is never assigned to itself: the arm that leaves it as it was says nothing
@@ -528,7 +563,7 @@ function read(chunks, opts, extra, last) {
         let rest
         if (a.length === st.length) {
           // where the arms differ, the slot is one variable given in each arm: reuse its name, or name it before the IF
-          rest = matchSlots(a, st, (k) => (k < f.before.length ? f.before[k].txt : '0'))
+          rest = matchSlots(a, st, (k) => (k < f.before.length ? f.before[k].txt : '0'), opts.origin ? f.before : null)
         } else {
           // arms of different depths (they read different numbers of inputs, or pushed different numbers of items):
           // what follows reads from the top, so their slots are matched from the top; below what they share, a read
@@ -542,7 +577,7 @@ function read(chunks, opts, extra, last) {
           const shared = AL.length === BL.length && AL.every((v, k) => v.txt === BL[k].txt)
           // the marker notes whether the script's own items differ below, or only inputs neither arm reads
           const pushed = [...AL, ...BL].some((v) => v.input === undefined && v.marker === undefined)
-          rest = [...(shared ? AL : [MARKER(i, pushed)]), ...matchSlots(A, B, () => '0')]
+          rest = [...(shared ? AL.map((v, k) => alike(v, BL[k])) : [MARKER(i, pushed)]), ...matchSlots(A, B, () => '0')]
         }
         // highest index first, so each insertion leaves the ones below it in place; declarations hoist to the
         // outermost IF
@@ -563,10 +598,12 @@ function read(chunks, opts, extra, last) {
             for (const g of ifs) { g.thenMark += preIns.length; if (g.elseMark !== undefined) g.elseMark += preIns.length }
           }
         }
-        st.length = 0; st.push(...rest)
-        // an ELSE with nothing under it says nothing
-        if (lines[lines.length - 1] === `${pad0}ELSE`) lines.pop()
+        // an ELSE with nothing under it says nothing (nor does a place no value was named in)
+        let end = lines.length - 1
+        while (end >= 0 && typeof lines[end] !== 'string' && lines[end].text === undefined) end--
+        if (lines[end] === `${pad0}ELSE`) lines.splice(end, 1)
         emit('END IF')
+        st.length = 0; st.push(...rest)
         continue
       }
 
@@ -583,8 +620,8 @@ function read(chunks, opts, extra, last) {
     }
   }
   if (listedFrom === undefined) {
-    // what is left on the stack is named, as the author would have written it
-    for (let k = 0; k < st.length; k++) if (!st[k].simple) st[k] = materialise(st[k])
+    // what is left on the stack is named, as the author would have written it; with `origin`, a literal left too
+    for (let k = 0; k < st.length; k++) if (!st[k].simple || st[k].place) st[k] = materialise(st[k])
     if (ifs.length) warnings.push(`⚠ ${ifs.length} IF(s) never closed by an ENDIF`)
     for (const v of alt) warnings.push(`⚠ left on the altstack: ${v.txt}`)
     if (st.some((v) => v.marker !== undefined && v.pushed)) warnings.push('⚠ below what is left, what the stack holds depends on which arm of an IF ran')
@@ -606,7 +643,8 @@ function read(chunks, opts, extra, last) {
     ks.forEach((k, j) => { const nm = ks.length === 1 ? r : `${r}${j + 1}`; if (!taken.has(nm)) names[k] = nm })
   }
   const named2 = (s) => s.replace(/\u0001(\d+)\u0002/g, (_, k) => names[Number(k)])
-  const out = lines.map(named2)
+  // a place a value held is a line only where it was named
+  const out = lines.filter((l) => typeof l === 'string' || l.text !== undefined).map((l) => named2(typeof l === 'string' ? l : l.text))
   if (inputs.length) out.unshift(`INPUT ${names.slice().reverse().map((n) => `${n}$`).join(', ')}`)
   return {
     lines: out,
@@ -614,6 +652,7 @@ function read(chunks, opts, extra, last) {
     inputs: names.slice().reverse(),
     warnings: warnings.map(named2),
     ...(listedFrom !== undefined ? { listedFrom } : {}),
+    joins: [...joins],
   }
 }
 
@@ -766,7 +805,7 @@ export function readCovenant(script, names = {}) {
   const fieldAt = []
   for (let at = scriptCodeVarIntSize(length) + (thread ? SV1_DECLARATION.length : 0) + 1, k = 0; k < fields.length; at += fields[k].width + 1, k++) fieldAt.push(at)
   const protect = ['spenderOutputs', ...after.filter(n => n !== 'OUTS')]
-  const run = (unlock) => unbasic(body, { stack: [...unlock, 'spenderOutputs', ...after], protect: [...protect, ...unlock], marks: true, moves: true })
+  const run = (unlock) => unbasic(body, { stack: [...unlock, 'spenderOutputs', ...after], protect: [...protect, ...unlock], marks: true, moves: true, origin: true })
 
   // how many pushes the spend makes below its outputs: as many as the program reads from below what is named; then
   // read with that many named, in0 the deepest
@@ -968,17 +1007,19 @@ export function readCovenant(script, names = {}) {
     || (s.t === 'if' && [...s.then, ...s.else].some(x => setsSome(x, names)))
   const varsOf = (e) => { const n = new Set(); deep(e, x => { if (x?.t === 'var') n.add(x.v) }); return n }
   /**
-   * A first value no path reads: the line goes, unless an IF after it assigns the name in both arms, which the
-   * compiler only takes for a name that exists before it. Then the ELSE arm's first line, `t = E`, becomes the
-   * declaration and leaves the arm, where nothing between them sets what E reads. `after`: what runs once `list` is done.
+   * A first value no path reads, of a name declared for what an IF's arms give (`r.joins`): the line goes, unless an
+   * IF after it assigns the name in both arms, which the compiler only takes for a name that exists before it. Then
+   * the ELSE arm's first line, `t = E`, becomes the declaration and leaves the arm, where nothing between them sets
+   * what E reads. A value the script works out, named where it does, stays. `after`: what runs once `list` is done.
    */
+  const declared = new Set(r.joins)
   const unread = (list, after = []) => {
     list = list.slice()
     const out = []
     for (let k = 0; k < list.length; k++) {
       const s = list[k]
       const next = [...list.slice(k + 1), ...after]
-      if (s.t === 'let' && /^t\d+$/.test(s.name) && !readFirst(next, s.name)) {
+      if (s.t === 'let' && declared.has(s.name) && !readFirst(next, s.name)) {
         const j = list.findIndex((x, i) => i > k && (readsIn(x, s.name) || setsSome(x, new Set([s.name]))))
         const g = list[j]
         if (g?.t === 'if' && assigns(g.then, s.name) && assigns(g.else, s.name)) {

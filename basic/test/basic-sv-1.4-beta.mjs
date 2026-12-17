@@ -27,6 +27,9 @@
 //   hot       covenants whose INPUTs lie under eleven fields, read often in an IF chain and in two IFs: what each brings
 //             up before the IF that reads it, mainnet and thread; each read back and compiled again to its bytes (the
 //             search finds the same); spent as above
+//   origins   readings that name a value where the script works it out: one worked out before an IF chain and read in
+//             one deep arm only, a literal a name holds (copied, moved, or set and never read); each, mainnet and
+//             thread, compiled again to its bytes
 //   sweep     programs made at random (seeded): nested IFs, an IF in a FOR, names given anew in arms; each smaller than
 //             1.3 beta compiles it, and spent as above with the values its BASIC gives, worked out here, and with one
 //             byte of them changed
@@ -461,6 +464,25 @@ for (const [what, want, o] of HSPENDS) {
   built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
 }
 
+// ── readings that name a value where the script works it out: one read in a deep arm only, a literal a name holds ──────
+const DEEPARM = 'DIM n%4, k$32\nINPUT a%1, x$\nh = SHA256(CAT(x, k))\nIF a = 1 THEN\n  OUTPUT 0 = THIS WITH n = n + 1\nELSE IF a = 2 THEN\n' +
+  '  OUTPUT 0 = THIS WITH n = n + 2\nELSE\n  IF a = 3 THEN\n    OUTPUT 0 = THIS WITH k = h\n  ELSE\n    VERIFY a = 4\n    OUTPUT 0 = THIS WITH n = 0\n  END IF\nEND IF\n'
+const ORIGINS = [
+  ['a value worked out before an IF chain, read in one deep arm only', DEEPARM, { n: 1, k: Array(32).fill(7) }, ['a', 'x']],
+  ['a literal a name holds, doubled', 'DIM b$8\none = &H0101\none = CAT(one, one)\none = CAT(one, one)\nOUTPUT 0 = THIS WITH b = one\n', { b: Z(8) }, []],
+  ['a literal a name holds, moved; one set and never read', 'DIM k$3\nINPUT a%1\ns = 3\nw = NUM2BIN(a, s)\ns = 5\nOUTPUT 0 = THIS WITH k = w\n', { k: Z(3) }, ['a']],
+]
+let originsRead = 0
+for (const [what, src, state, inputs] of ORIGINS) {
+  for (const s of [src, 'VERSION SV 1\n' + src]) {
+    const bytes = v14.compileCovenant(s, { state }).script, r = reader.readCovenant(bytes, { fields: Object.keys(state), inputs })
+    let again
+    try { again = r.text != null && hex(v14.compileCovenant(r.text, { state: r.state }).script) === hex(bytes) } catch { again = false }
+    check(again, `${what}${s === src ? '' : ', thread'}: its reading compiles to other bytes: ${r.text ?? r.why}`)
+    if (again) originsRead++
+  }
+}
+
 // ── a sweep of programs made at random (seeded): nested IFs, an IF in a FOR, names given anew in arms, VERIFYs in
 // them; each spent with the values its BASIC gives, worked out here, and with one byte of them changed ──────────────
 let seed = 7
@@ -694,7 +716,8 @@ console.log(`\n${fail === 0 ? '✅' : '⚠'}  ${pass} passed, ${fail} failed   [
   `1.3 beta reads its own, ${readBack} readings, mainnet and thread, compiled again to their bytes; ${joinsRead} of 6 covenants ` +
   `whose IF arms end alike read back; ${widthsSized} of ${WIDTHS.length} covenants with the width checks they should have, ` +
   `${widthsRead} of ${WIDTHS.length * 2} read back, mainnet and thread; ${hotsRight} of ${HOTS.length * 2} covenants with the ` +
-  `values brought up they should have, ${hotsRead} read back to their bytes; ${SWEEP} programs made at random, ${sweepShrunk} smaller than 1.3 beta compiles them ` +
+  `values brought up they should have, ${hotsRead} read back to their bytes; ${originsRead} of ${ORIGINS.length * 2} readings that name ` +
+  `a value where it is worked out compiled again to their bytes; ${SWEEP} programs made at random, ${sweepShrunk} smaller than 1.3 beta compiles them ` +
   `(${sweep13} bytes to ${sweep14}); ${spendsRight} of ${built.length} mainnet ` +
   `spends judged as they should be by both judges, 1.4 beta's after ${(tries14 / built14).toFixed(1)} tries each; the frame alone ` +
   `on ${FRAMES} spends, ${fitting} fitting, every S low, and ${edgesRight} of ${EDGES.length} digests at the edges judged by digestFits and both judges alike; ` +
