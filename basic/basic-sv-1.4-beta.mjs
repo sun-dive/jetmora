@@ -33,6 +33,9 @@
  *   - a $ field's new value is checked for its width only where that width is not sure (`widthsAt`): each value
  *     followed as the program runs, a hash 32 or 20 bytes, NUM2BIN, LEFT, RIGHT and SUBSTR the length they are given,
  *     CAT its two together, a field its own width, TXID 32; what an INPUT gives is never sure, so it is always checked
+ *   - a value the program began with that it reads from deeper than 16 at least twice (3 bytes a read) is brought up
+ *     (ROLL) before the first IF that reads it, where that makes the script smaller: a search tries each such name,
+ *     the most read first, on top of those kept and under them (`compileCovenant`)
  *   - OUTPUT n = THIS: the script code (LEFT, SUBSTR and RIGHT of it), the fields the output writes put in, and each
  *     other run of it taken from the script code or written field by field, whichever looks fewer bytes. The script
  *     code's length is in the script, so a covenant is built until its length holds still. THIS is written three ways,
@@ -704,10 +707,13 @@ function constValue(e, consts, loopVars) {
 
 /**
  * Compile statements onto `a`, a stack model that already exists. `moves` (a covenant's program): a value read for
- * the last time is moved (ROLL) rather than copied, and an IF's arms end alike without the alt stack (`branch`).
+ * the last time is moved (ROLL) rather than copied, and an IF's arms end alike without the alt stack (`branch`); the
+ * names `hot` lists, each brought up (ROLL) before the first IF that reads it, in that order, the last on top.
+ * → { assigned, unrolled, deep: how many times each name the program began with is read from deeper than 16 }
  */
-function emitProgram(prog, a, consts, maxOps, moves = false) {
+function emitProgram(prog, a, consts, maxOps, moves = false, hot = []) {
   const assigned = []
+  const deep = new Map(), raised = new Set()
   /** FOR counters: inside their body a compile-time constant, never a stack slot. */
   const loopVars = new Map()
   let unrolled = 0
@@ -746,6 +752,7 @@ function emitProgram(prog, a, consts, maxOps, moves = false) {
         if ((e.v === 'VER' || e.v === 'DEPTH') && !a.st.includes(e.v)) {
           a.o(e.v === 'VER' ? OP.OP_VER : OP.OP_DEPTH, 0, ['_t']); return
         }
+        if (moves && initial.has(e.v) && a.depth(e.v) > 16) deep.set(e.v, (deep.get(e.v) ?? 0) + 1)
         // its last read moves it, unless it lies under the open IF's arms
         if (moves && e.last && a.st.lastIndexOf(e.v) >= floor) { a.roll(e.v, '_t'); return }
         a.pick(e.v, '_t')
@@ -939,6 +946,11 @@ function emitProgram(prog, a, consts, maxOps, moves = false) {
       }
     }
     const at = (n) => a.st.lastIndexOf(n)
+    // a name `hot` lists that this IF reads, and does not assign, brought up, where it is free to move
+    const reads = hot.length ? namesUsed([s], new Set()) : null
+    for (const n of hot) {
+      if (!raised.has(n) && reads.has(n) && !names.has(n) && at(n) >= floor) { a.roll(n, n); raised.add(n) }
+    }
     const given = [...names].filter(n => s.after.has(n))
     const up = given.filter(n => at(n) >= floor && s.into.has(n)).sort((x, y) => at(x) - at(y))
     let j = up.length
@@ -1093,7 +1105,7 @@ function emitProgram(prog, a, consts, maxOps, moves = false) {
   }
 
   run(prog)
-  return { assigned, unrolled }
+  return { assigned, unrolled, deep }
 }
 
 /**
@@ -1886,7 +1898,7 @@ function bringUp(a, name) {
   a.st.push(name)
 }
 
-function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, mode = 'best', order = 'walk') {
+function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, mode = 'best', order = 'walk', hot = []) {
   const layout = [], inputs = [], body = []
   let running = false
   for (const s of prog) {
@@ -1933,38 +1945,58 @@ function covenantOps(prog, env, fieldOffset, target = 'mainnet', scLength = 0, m
   a.num(0, '_outs')
   const bind = { t: 'let', name: '_ok', e: C('SAMEBYTES', C('HASH256', C('CAT', V('_outs'), V('_spender'))), V('_ho')) }
   // the program in fewer bytes; the frame before it as pushTxVerifyOps writes it, so the reader finds it
-  const programFrom = a.ops.length
-  const r = emitProgram([...pre, ...low.body, bind], a, env.consts ?? {}, env.maxOps ?? 500_000, true)
+  const programFrom = a.ops.length, begins = a.st.slice()
+  const r = emitProgram([...pre, ...low.body, bind], a, env.consts ?? {}, env.maxOps ?? 500_000, true, hot)
   a.ops.splice(programFrom, a.ops.length - programFrom, ...fewerMoves(smaller(a.ops.slice(programFrom))))
   const head = target === 'thread' ? DECLARATION_CHUNKS : []
-  return { ops: [...head, ...a.ops], layout, inputs, signed: low.need.sig, assigned: r.assigned, unrolled: r.unrolled, target }
+  return { ops: [...head, ...a.ops], layout, inputs, signed: low.need.sig, assigned: r.assigned, unrolled: r.unrolled, target,
+    deep: r.deep, begins }
 }
 
 /**
  * Compile a covenant: its DIM fields, its INPUTs, its program and the frame around them.
  * env: { state: { field: value } for this instance, consts?, maxOps? }
- * → { ops, script (bytes), layout, inputs, signed, assigned, unrolled, target }. The first field's data starts one
+ * → { ops, script (bytes), layout, inputs, signed, assigned, unrolled, target, hot }. The first field's data starts one
  * byte into the script, after the varint BIP143 puts in front of the script code, and on a thread after the lock's
  * declaration too; and an output written from the script code's slices holds its length: so the script is built until
  * its length holds still, starting from a length past any covenant's. It is built six ways, THIS writing the script
  * code's runs as they look cheapest, every run it can from the script code, or every field, each with the preimage
- * read in either order, and the smallest kept (the first of those when they are alike).
+ * read in either order, and the smallest kept (the first of those when they are alike). Then the names the program
+ * began with that it reads from deeper than 16 at least twice, the most so read first, then the deepest: each is
+ * tried brought up before the first IF that reads it, on top of those kept so far and under them, in the way kept,
+ * and kept where the script is smaller (`emitProgram`'s `hot`); with those, it is built six ways again, and the
+ * smallest of all kept.
  */
 export function compileCovenant(src, env = {}) {
   const { prog, target } = parseSource(src, true)
   const head = target === 'thread' ? SV1_DECLARATION.length : 0
-  const build = ([mode, order]) => {
+  const build = ([mode, order], hot = []) => {
     let len = 0x10000
     for (let builds = 1; ; builds++) {
-      const c = covenantOps(prog, env, scriptCodeVarIntSize(len) + head + 1, target, scriptCodeVarIntSize(len) + len, mode, order)
+      const c = covenantOps(prog, env, scriptCodeVarIntSize(len) + head + 1, target, scriptCodeVarIntSize(len) + len, mode, order, hot)
       const script = toBytes(c.ops)
-      if (script.length === len) return { ...c, script }
+      if (script.length === len) return { ...c, script, way: [mode, order] }
       if (builds === 8) throw new Error('BASIC: the covenant\'s length did not hold still in 8 builds')
       len = script.length
     }
   }
-  return ['walk', 'used'].flatMap(order => ['best', 'slices', 'fields'].map(mode => [mode, order])).map(build)
-    .reduce((x, y) => y.script.length < x.script.length ? y : x)
+  const ways = ['walk', 'used'].flatMap(order => ['best', 'slices', 'fields'].map(mode => [mode, order]))
+  const smallest = (list) => list.reduce((x, y) => y.script.length < x.script.length ? y : x)
+  const plain = smallest(ways.map((w) => build(w)))
+  const tried = [...plain.deep].filter(([, n]) => n >= 2)
+    .sort((x, y) => y[1] - x[1] || plain.begins.indexOf(x[0]) - plain.begins.indexOf(y[0])).map(([n]) => n)
+  let hot = [], size = plain.script.length
+  for (const n of tried) {
+    let kept = null
+    for (const h of [[...hot, n], [n, ...hot]]) {
+      const z = build(plain.way, h).script.length
+      if (z < size) { size = z; kept = h }
+    }
+    if (kept) hot = kept
+  }
+  const chosen = hot.length ? smallest([plain, ...ways.map((w) => build(w, hot))]) : plain
+  const { deep, begins, way, ...out } = chosen
+  return { ...out, hot: chosen === plain ? [] : hot }
 }
 
 /**

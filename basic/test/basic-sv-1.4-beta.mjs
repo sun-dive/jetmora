@@ -24,6 +24,9 @@
 //             the program sets; the SIZE opcodes each should have, mainnet; each read back, mainnet and thread, and
 //             compiled again to its bytes but for two shapes the reader does not give back. Spent as above, with outputs
 //             made to fit around a value of another width: refused by the width check, as nothing else would
+//   hot       covenants whose INPUTs lie under eleven fields, read often in an IF chain and in two IFs: what each brings
+//             up before the IF that reads it, mainnet and thread; each read back and compiled again to its bytes (the
+//             search finds the same); spent as above
 //   sweep     programs made at random (seeded): nested IFs, an IF in a FOR, names given anew in arms; each smaller than
 //             1.3 beta compiles it, and spent as above with the values its BASIC gives, worked out here, and with one
 //             byte of them changed
@@ -419,6 +422,45 @@ for (const [what, want, o] of WSPENDS) {
   built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
 }
 
+// ── values read often from deeper than 16, brought up before the IF that reads them ──────────────────────────────────
+const DEEP = 'DIM a$33, b$33, c%8, d%8, e%8, f%8, g%8, h%8, i%8, j%8, k%8\n'
+const DEEP0 = { a: Array(33).fill(2), b: Array(33).fill(3), c: 1, d: 2, e: 3, f: 4, g: 5, h: 6, i: 7, j: 8, k: 9 }
+const CHAIN = DEEP + 'INPUT s%1, x%2\nIF s = 1 THEN\n  OUTPUT 0 = THIS WITH c = c + x\nELSE IF s = 2 THEN\n  OUTPUT 0 = THIS WITH d = d + x\n' +
+  'ELSE IF s = 3 THEN\n  OUTPUT 0 = THIS WITH e = e + x\nELSE\n  VERIFY s = 4\n  OUTPUT 0 = THIS WITH f = f + x\nEND IF\n'
+const TWO = DEEP + 'INPUT s%1, x%2, y%2\nIF s = 1 THEN\n  VERIFY x > y\nELSE\n  VERIFY s = 2 AND y > x\nEND IF\n' +
+  'IF x + y > 10 THEN\n  OUTPUT 0 = THIS WITH c = c + x + y\nELSE\n  OUTPUT 0 = THIS WITH d = d + x - y + s\nEND IF\n'
+// [what, source, the names its INPUTs, what 1.4 beta brings up]
+const HOTS = [['an IF chain on s', CHAIN, ['s', 'x'], ['s']], ['two IFs on x and y', TWO, ['s', 'x', 'y'], ['x', 'y']]]
+let hotsRight = 0, hotsRead = 0
+for (const [what, src, inputs, hot] of HOTS) {
+  for (const s of [src, 'VERSION SV 1\n' + src]) {
+    const c = v14.compileCovenant(s, { state: DEEP0 }), r = reader.readCovenant(c.script, { fields: Object.keys(DEEP0), inputs })
+    check(c.hot.join() === hot.join(), `${what}${s === src ? '' : ', thread'}: brought up [${c.hot}], not [${hot}]`)
+    if (c.hot.join() === hot.join()) hotsRight++
+    let again
+    try { again = r.text != null && hex(v14.compileCovenant(r.text, { state: r.state }).script) === hex(c.script) } catch { again = false }
+    check(again, `${what}${s === src ? '' : ', thread'}: its reading compiles to other bytes: ${r.text ?? r.why}`)
+    if (again) hotsRead++
+  }
+}
+const deep = (o) => ({ ...DEEP0, ...o })
+const HSPENDS = [
+  ['s = 1, c + x', true, { src: CHAIN, state: DEEP0, inputs: { s: 1, x: 5 }, outs: (v) => [THIS(v, deep({ c: 6 }), CHAIN)] }],
+  ['s = 2, d + x', true, { src: CHAIN, state: DEEP0, inputs: { s: 2, x: 5 }, outs: (v) => [THIS(v, deep({ d: 7 }), CHAIN)] }],
+  ['s = 3, e + x', true, { src: CHAIN, state: DEEP0, inputs: { s: 3, x: 5 }, outs: (v) => [THIS(v, deep({ e: 8 }), CHAIN)] }],
+  ['s = 4, f + x', true, { src: CHAIN, state: DEEP0, inputs: { s: 4, x: 5 }, outs: (v) => [THIS(v, deep({ f: 9 }), CHAIN)] }],
+  ['s = 5: VERIFY s = 4 fails', false, { src: CHAIN, state: DEEP0, inputs: { s: 5, x: 5 }, outs: (v) => [THIS(v, deep({ f: 9 }), CHAIN)] }],
+  ['s = 2, but c changed', false, { src: CHAIN, state: DEEP0, inputs: { s: 2, x: 5 }, outs: (v) => [THIS(v, deep({ c: 6 }), CHAIN)] }],
+  ['two IFs, s = 1, x 7 > y 5', true, { src: TWO, state: DEEP0, inputs: { s: 1, x: 7, y: 5 }, outs: (v) => [THIS(v, deep({ c: 13 }), TWO)] }],
+  ['two IFs, s = 2, y 3 > x 2', true, { src: TWO, state: DEEP0, inputs: { s: 2, x: 2, y: 3 }, outs: (v) => [THIS(v, deep({ d: 3 }), TWO)] }],
+  ['two IFs, s = 1, x 2 > y 3 fails', false, { src: TWO, state: DEEP0, inputs: { s: 1, x: 2, y: 3 }, outs: (v) => [THIS(v, deep({ d: 1 }), TWO)] }],
+  ['two IFs, s = 2, d one more', false, { src: TWO, state: DEEP0, inputs: { s: 2, x: 2, y: 3 }, outs: (v) => [THIS(v, deep({ d: 4 }), TWO)] }],
+]
+for (const [what, want, o] of HSPENDS) {
+  built.push({ what: `1.3 beta: ${what}`, want, ...spendOf(v13, o) })
+  built.push({ what: `1.4 beta: ${what}`, want, ...spendOf(v14, o) })
+}
+
 // ── a sweep of programs made at random (seeded): nested IFs, an IF in a FOR, names given anew in arms, VERIFYs in
 // them; each spent with the values its BASIC gives, worked out here, and with one byte of them changed ──────────────
 let seed = 7
@@ -651,7 +693,8 @@ console.log(`\n${fail === 0 ? '✅' : '⚠'}  ${pass} passed, ${fail} failed   [
   `1.4 beta's frame, and smaller by at least the frame; ${readSame} read as ` +
   `1.3 beta reads its own, ${readBack} readings, mainnet and thread, compiled again to their bytes; ${joinsRead} of 6 covenants ` +
   `whose IF arms end alike read back; ${widthsSized} of ${WIDTHS.length} covenants with the width checks they should have, ` +
-  `${widthsRead} of ${WIDTHS.length * 2} read back, mainnet and thread; ${SWEEP} programs made at random, ${sweepShrunk} smaller than 1.3 beta compiles them ` +
+  `${widthsRead} of ${WIDTHS.length * 2} read back, mainnet and thread; ${hotsRight} of ${HOTS.length * 2} covenants with the ` +
+  `values brought up they should have, ${hotsRead} read back to their bytes; ${SWEEP} programs made at random, ${sweepShrunk} smaller than 1.3 beta compiles them ` +
   `(${sweep13} bytes to ${sweep14}); ${spendsRight} of ${built.length} mainnet ` +
   `spends judged as they should be by both judges, 1.4 beta's after ${(tries14 / built14).toFixed(1)} tries each; the frame alone ` +
   `on ${FRAMES} spends, ${fitting} fitting, every S low, and ${edgesRight} of ${EDGES.length} digests at the edges judged by digestFits and both judges alike; ` +
