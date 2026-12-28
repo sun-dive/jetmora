@@ -19,10 +19,8 @@
 // ★★ WHAT CARRIES OVER FROM PharLap UNCHANGED, because it was right:
 //   | a MINIMUM GAP between requests | 350 ms, so concurrent paths cannot burst |
 //   | a 429 branch with BACKOFF | 500 / 1000 / 1500 ms, 3 retries |
-//   ⇒ The SDK has NEITHER. `WhatsOnChain.isValidRootForHeight` has three cases — ok, 404, and
-//     **`else → throw`** — so a rate limit surfaces as *"failed to verify merkleroot"*, indistinguishable
-//     from a bad proof. ⛔ A verifier that reports "invalid" when it was merely throttled is worse than
-//     one that waits.
+//   ⇒ Without them, a rate limit surfaces as a failed proof check, indistinguishable from a bad proof.
+//     ⛔ A verifier that reports "invalid" when it was merely throttled is worse than one that waits.
 //
 // ⚠ TWO DELIBERATE DIFFERENCES FROM THE REFERENCE, stated rather than smuggled in:
 //   1. **The queue is PER HOST.** PharLap uses one global chain for both WoC and BananaBlocks, which is

@@ -3,8 +3,7 @@
 //
 // ══ SPV — MERKLE PROOFS AND PROOF CHAINS ═════════════════════════════════════════════════════════════
 //
-// ⚖ **Ported from `PharLap/src/tokenProtocol.ts`, which is sun-dive's OWN code** — its only `@bsv/sdk`
-//   import was `Hash` (sha256, native in PHP). Nothing here derives from the SDK's `MerklePath`.
+// ⚖ **Ported from `PharLap/src/tokenProtocol.ts`, which is sun-dive's OWN code**; sha256 is PHP's own `hash()`.
 //
 // ⛔⛔⛔ THIS IS **BITCOIN'S** MERKLE TREE. `server/merkle.php` IS NOT, AND THEY MUST NEVER BE SHARED.
 //   `merkle.php` is **RFC 6962** for jetmora's own §5.1 roots, and it differs exactly where it bites:
