@@ -52,12 +52,16 @@ deployment:
     - /bin/cp server/covenant-entry.php "$DEPLOYPATH/threads/covenant-entry.php"
     # the judge, which append.php loads only when a tick is appended: a missing one breaks appends, never reads.
     # thread.php requires ../../ (threads/): covenant-entry, preimage, dispatch; the JF interpreter requires
-    # ops-jf, secp256k1 (rfc6979) and ed25519; the SV interpreter requires ops-sv, number-sv, secp256k1 and
-    # wallet/bsv/transaction. JF and SV are the sets served here: a BT tick gets no verdict.
+    # ops-jf, secp256k1 (rfc6979) and ed25519; jetForth 4's requires ops-jf4, number-jf4, secp256k1 and ed25519;
+    # the SV interpreter requires ops-sv, number-sv, secp256k1 and wallet/bsv/transaction. JF, revisions 3 and 4,
+    # and SV are the sets served here: a BT tick gets no verdict.
     - /bin/cp server/dispatch.php "$DEPLOYPATH/threads/dispatch.php"
     - /bin/cp server/preimage.php "$DEPLOYPATH/threads/preimage.php"
     - /bin/cp server/interpreter-jf.php "$DEPLOYPATH/threads/interpreter-jf.php"
     - /bin/cp server/ops-jf.php "$DEPLOYPATH/threads/ops-jf.php"
+    - /bin/cp server/interpreter-jf4.php "$DEPLOYPATH/threads/interpreter-jf4.php"
+    - /bin/cp server/ops-jf4.php "$DEPLOYPATH/threads/ops-jf4.php"
+    - /bin/cp server/number-jf4.php "$DEPLOYPATH/threads/number-jf4.php"
     - /bin/cp server/interpreter-sv.php "$DEPLOYPATH/threads/interpreter-sv.php"
     - /bin/cp server/ops-sv.php "$DEPLOYPATH/threads/ops-sv.php"
     - /bin/cp server/number-sv.php "$DEPLOYPATH/threads/number-sv.php"

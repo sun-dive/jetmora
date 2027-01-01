@@ -55,7 +55,7 @@
 //             by its holder; made ready before its NOT BEFORE tick index, refused here and never sent; then at it, by
 //             the new holder. Both land, and read back with PHP's verdicts
 //   JF 4      a thread only its owner can tick: on a host without JF 4's files the tick gets no verdict (501); with them
-//             beside the service, resend() lands the very bytes, and its ticks land and read back. A value skipped is
+//             deployed, resend() lands the very bytes, and its ticks land and read back. A value skipped is
 //             refused here and there in the same words. A lock of stdForth gets no verdict, here or there
 //   pins      SERVICE_LIMITS and the reader's words held to server/append.php's source
 //   layers    the cross-thread attack against copies with each of its two guards taken out: either one alone holds
@@ -979,21 +979,24 @@ console.log('\n── the SV set: an SV tick, on a host without the set and on t
   ok(b.status === 201, `and the next SV tick lands (${b.status})`)
 }
 
-// ── JF 4: on a host without its files, no verdict; with them beside the service, resend() lands, and so do ticks ──
-console.log('\n── JF 4: a tick on a host without its files, and with them beside the service ──')
+// ── JF 4: on a host without its files, no verdict; deployed as .cpanel.yml deploys them, resend() lands, and so do ticks ──
+console.log('\n── JF 4: a tick on a host without its files, and on the service as .cpanel.yml deploys it ──')
 {
   const J = JF4, files = ['interpreter-jf4.php', 'number-jf4.php', 'ops-jf4.php'], at = f => join(DOCROOT, 'threads', f)
   // its owner's signature and nothing else; the next output this lock, its value and the tick's nSequence one more
   const lock = Uint8Array.from([J.VER, 4, 0, 0x4a, 0x46, J.DEPTH, 0x51, J.NUMEQUALVERIFY, 32, ...OWNER.publicKey, J.PREIMAGE, J.HASH256, J['ED25519-CHECKSIGVERIFY'],
     J.TXVALUE, J['1+'], 0x58, J.NUM2BIN, J.SCRIPTCODE, J.CAT, J.HASH256, J['OUTPUTS-HASH'], J.EQUALVERIFY, J.NSEQUENCE, J.TXVALUE, J['1+'], J['=']])
-  for (const f of files) rmSync(at(f), { force: true })
+  // taken away before this server first loads them, as the SV set's are above
+  const deployed = files.filter(f => existsSync(at(f))).map(f => [f, readFileSync(at(f))])
+  ok(deployed.length === files.length, `.cpanel.yml deploys JF 4: ${deployed.length} of its ${files.length} files beside the service`)
+  for (const [f] of deployed) rmSync(at(f))
   const T = await thread('jf4 first', OWNER, { script: lock })
   const { w, t } = writerOf(REAL, T, { unlock: signedUnlock(OWNER) })
   const a = await w.write(counter)
   ok(a.status === 501 && /does not ship interpreter-jf4\.php/.test(a.error ?? ''), `a host without JF 4: judged here and sent, the tick gets no verdict there (${a.status}: ${a.error})`)
-  for (const f of files) copyFileSync(join(HERE, '../server', f), at(f))
+  for (const [f, bytes] of deployed) writeFileSync(at(f), bytes)
   const r = await w.resend()
-  ok(r?.status === 201 && same(r.bytes, a.bytes), `its files put there: resend() lands the very bytes it sent (${r?.status})`)
+  ok(r?.status === 201 && same(r.bytes, a.bytes), `its files deployed: resend() lands the very bytes it sent (${r?.status})`)
   const st = []
   for (let k = 0; k < 3; k++) st.push((await w.write(counter)).status)
   ok(st.every(s => s === 201), `and the next three ticks land (${st.join(' ')})`)
