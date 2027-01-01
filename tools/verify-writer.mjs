@@ -65,7 +65,8 @@
 //   pins      SERVICE_LIMITS and the reader's words held to server/append.php's source
 //   layers    the cross-thread attack against copies with each of its two guards taken out: either one alone holds
 //   mutants   the writer, the reader, the client and tick() altered in copies: each copy must fail a scenario above
-//   page      what a page loads names nothing of node's
+//   page      what a page loads names nothing of node's, and a page that only finds a thread and reads its tip loads no
+//             interpreter
 //   browser   ONE headless Chromium run, the page served by the same php -S as the service: it compiles the covenant,
 //             registers a thread, writes with a WebCrypto key and the default ledger, which is IndexedDB there, loses a
 //             send, is reloaded, and must then send the recorded successor and never another; a second store name on the
@@ -350,7 +351,7 @@ const SCENARIOS = {
   async lands(M, c) {
     const T = await thread('lands')
     c.ok(same(T.id, create(T.fields.sourceHash, T.fields.script, T.fields.state, T.fields.authorised).id),
-         'a thread registered: the id the service answers is the id tools/thread.mjs create() derives')
+         'a thread registered: the id the service answers is the id tools/genesis.mjs create() derives')
     const { w, service } = writerOf(M, T)
     const st = []
     for (let k = 0; k < 6; k++) { service.packed = k % 2 === 1; st.push((await w.write(counter)).status) }
@@ -1175,6 +1176,9 @@ console.log('\n── page: what a page loads to write and read ──')
   }
   ok(problems.length === 0, `the writer, the reader and the client, and the ${GRAPH.length - 3} files they load (${GRAPH.slice(3).join(', ')}), import only each other and name nothing of node's`
      + (problems.length ? `: ${[...new Set(problems)].join('; ')}` : ''))
+  // the same search finds the interpreters among what the writer loads
+  const reads = importGraph(HERE, ['thread-service.mjs', 'genesis.mjs', 'entry.mjs']), judges = files => files.filter(f => f.startsWith('interpreter'))
+  ok(judges(reads).length === 0 && judges(GRAPH).length === 3, `a page that finds a thread and reads its tip loads ${reads.join(', ')}: no interpreter (the writer and the reader load ${judges(GRAPH).join(', ')})`)
 }
 
 // ── the browser ──────────────────────────────────────────────────────────────────────────────────────────────────────

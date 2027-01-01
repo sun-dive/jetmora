@@ -6,11 +6,9 @@
 // a tick from the tip and runs its script before it signs the append, and a reader checks each tick it reads back, with
 // the verdict the thread service reaches. Each function is its PHP namesake:
 //
-//   create(sourceHash, script, state, authorised) → { commitment, id }
-//       the genesis (spec §2): commitment = LP(source_hash) ‖ LP(script) ‖ LP(state) ‖ LP(authorised), id = HASH256 of it,
-//       LP a 4-byte big-endian length. The id is derived, never asserted.
-//   authorisedHashes(publicKeys, k = 1) → bytes
-//       a key set packed as 0x02 ‖ k ‖ n ‖ (32 ‖ SHA-256(key)) × n, ascending: the keys hashed, never in the clear
+//   create(sourceHash, script, state, authorised), authorisedHashes(publicKeys, k = 1), ThreadError, AUTH_*
+//       a genesis and the keys it authorises: tools/genesis.mjs's, given here too. A page that only finds threads and reads
+//       their tips imports them from there, and loads no interpreter
 //   tick(prevEntryHash, prevIndex, prevLocking, prevValue, outputs, sequence, buildUnlocking, version = JF 3)
 //       → Promise<{ entry, bytes, hash, preimage }>
 //       the entry that spends output prevIndex of the tip. The preimage covers the tip's locking script and never this
@@ -61,69 +59,23 @@ import { interpreterFor, verByte, versionBuild, VersionError } from './dispatch.
 import { preimage, PreimageError } from './preimage.mjs'
 import { serializeEntry } from './entry.mjs'
 import { sha256, sha256d } from './sha256.mjs'
+import { ThreadError } from './genesis.mjs'
 import { JfHostError } from './interpreter-jf.mjs'
 import { Jf4HostError } from './interpreter-jf4.mjs'
 import { SvCryptoError } from './interpreter-sv.mjs'
 import { jfCrypto } from './jf-crypto.mjs'
 
 export { VersionError, JfHostError, Jf4HostError, SvCryptoError, PreimageError, jfCrypto }
-
-/** A genesis or a tick that cannot be built: CovenantThread's ThreadError. */
-export class ThreadError extends Error {}
+export { create, authorisedHashes, ThreadError, AUTH_OPEN, AUTH_V1_KEYS, AUTH_V2_HASHES } from './genesis.mjs'
 
 /** Bytes that are not a covenant entry, which CovenantEntry::decode refuses: no verdict is given on them. */
 export class CovenantEntryError extends Error {}
-
-/** spec §4.2a: `open` is the single byte 0x00; a key set is 0x01 (keys, read only) or 0x02 (hashes, what is written). */
-export const AUTH_OPEN = Uint8Array.of(0x00)
-export const AUTH_V1_KEYS = 0x01
-export const AUTH_V2_HASHES = 0x02
 
 const U64 = 1n << 64n
 const HASH_BYTES = { sha256: 32, sha1: 20, ripemd160: 20 }
 const VERIFIERS = ['ed25519Verify', 'ecdsaVerify']
 const bytes = b => b instanceof Uint8Array ? b : Uint8Array.from(b)
-const lp = b => [(b.length >>> 24) & 0xff, (b.length >>> 16) & 0xff, (b.length >>> 8) & 0xff, b.length & 0xff, ...b]
 const u32ok = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff
-
-// ── creating a thread ───────────────────────────────────────────────────────────────────────────────────────────────
-/**
- * The genesis: its commitment, and its id, HASH256 of the commitment. The id is computed from the commitment by anyone,
- * and is never stored inside the thing it identifies.
- * @param {Uint8Array|number[]} sourceHash  hash of the covenant's source
- * @param {Uint8Array|number[]} script      the compiled locking script
- * @param {Uint8Array|number[]} state       the initial state
- * @param {Uint8Array|number[]} authorised  packed per spec §4.2a: AUTH_OPEN, or authorisedHashes()
- * @returns {{commitment: Uint8Array, id: Uint8Array}}
- */
-export function create(sourceHash, script, state, authorised) {
-  if (!script.length) throw new ThreadError('a covenant with no script is not a covenant')
-  const commitment = Uint8Array.from([...lp(sourceHash), ...lp(script), ...lp(state), ...lp(authorised)])
-  return { commitment, id: Uint8Array.from(sha256d(commitment)) }
-}
-
-/**
- * A key set, packed with the keys HASHED (version 0x02): a public key in the clear is a search key, and the hash breaks
- * the link. SHA-256, not HASH160: a k-of-n set is several parties, where 80 bits of collision resistance is attackable.
- * The hashes ascending by their bytes, none twice, so one set has one encoding.
- * @param {Array<Uint8Array|number[]>} publicKeys raw public keys; only their hashes are packed
- * @param {number} [k] how many of them must sign
- * @returns {Uint8Array}
- */
-export function authorisedHashes(publicKeys, k = 1) {
-  const n = publicKeys.length
-  if (n === 0 || n > 255) throw new ThreadError('n must be 1..255')
-  if (!Number.isInteger(k) || k < 1 || k > n) throw new ThreadError('k must be 1..n')
-  const hashes = publicKeys.map(pk => sha256(bytes(pk))).sort(compareBytes)
-  for (let i = 1; i < n; i++) if (compareBytes(hashes[i - 1], hashes[i]) === 0) throw new ThreadError('duplicate key')
-  return Uint8Array.from([AUTH_V2_HASHES, k, n, ...hashes.flatMap(h => [h.length, ...h])])
-}
-
-/** Bytes compared as PHP's sort(SORT_STRING) compares them: byte by byte, a prefix first. */
-function compareBytes(a, b) {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i]
-  return a.length - b.length
-}
 
 // ── ticking it forward ──────────────────────────────────────────────────────────────────────────────────────────────
 /**

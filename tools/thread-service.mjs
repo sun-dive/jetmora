@@ -27,8 +27,8 @@
 //       thread holds entries older than the last one given
 //   entry(seq) → { seq, bytes } | { seq, pruned: true } | null      one entry by its sequence number; null if none
 //   register({ sourceHash, script, state, authorised }) → id
-//       authorised packed (tools/thread.mjs: AUTH_OPEN or authorisedHashes). The id the service answers must be the id
-//       the fields hash to (tools/thread.mjs create), or this throws.
+//       authorised packed (tools/genesis.mjs: AUTH_OPEN or authorisedHashes). The id the service answers must be the id
+//       the fields hash to (tools/genesis.mjs create), or this throws.
 //   append(genesis, entry, pubkey, signature) → { status, seq?, treeSize?, error?, reason?, reasonBytes? }
 //       one tick, with the append signature over its bytes. NEVER throws for an answer: every status comes back, and a
 //       request that got no answer comes back as status 0, because the writer must tell "refused" from "not known":
@@ -46,7 +46,7 @@
 //   application/octet-stream. The packed form's application/octet-stream needs a preflight, so packed writes work from
 //   the service's own origin only. tools/verify-writer.mjs measures both from a second origin.
 import { sha256d } from './sha256.mjs'
-import { create } from './thread.mjs'
+import { create } from './genesis.mjs'
 
 /** An answer the client cannot use: an error status, no answer, or a body that is not what the service sends. */
 export class ServiceError extends Error {
