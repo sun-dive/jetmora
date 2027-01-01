@@ -62,9 +62,9 @@
 //                entry bytes; a secp256k1 key (33 or 65 bytes) gives a DER signature over SHA-256 of what it is given,
 //                so over the entry bytes it signs appendSighash(bytes) (tools/thread.mjs), as server/append.php checks.
 //                ⚠ WebCrypto has no secp256k1: a page's secp256k1 key is its wallet's, readable in the page's memory
-//       unlock   (preimage, tip) → the unlocking script: basicUnlock(key) for a BASIC covenant, svUnlock(key) for an SV
-//                lock that checks one signature. A number unlock.size, the unlocking script's length, lets the size
-//                limit be checked before anything is signed
+//       unlock   (preimage, tip) → the unlocking script: basicUnlock(key) for a BASIC covenant in JF 3, jf4Unlock(key)
+//                for one in JF 4, svUnlock(key) for an SV lock that checks one signature. A number unlock.size, the
+//                unlocking script's length, lets the size limit be checked before anything is signed
 //       ledger   the tick ledger: by default indexedDbLedger() where IndexedDB exists, so a page that names none keeps
 //                its records across a reload; memory otherwise, one ledger for every writer in the process
 //       crypto   what the judge runs the script with (tools/jf-crypto.mjs)
@@ -111,6 +111,11 @@
 //                                        pushes; then what the covenant's INPUT line names, in its order: bytes (a
 //                                        Uint8Array or an array of byte values), or a number for a % input. Anything
 //                                        else is refused: WriterError
+//   jf4Unlock(key, inputs = []) → unlock   what a BASIC covenant in JF 4 asks for (basic/basic-jf4.mjs), SIGNED BY its
+//                                        owner: the key's Ed25519 signature over HASH256(PREIMAGE), then each INPUT in
+//                                        its order, bytes or a whole number, in the bytes the compiler's covenantUnlock
+//                                        gives. The covenant holds the key, so a tick does not carry it. An input that
+//                                        is neither is refused: WriterError
 //   svUnlock(key) → unlock               what an SV lock that checks one signature by key asks for, as pay-to-key-hash
 //                                        does (spec §3.3, SV revision 1): the key's secp256k1 signature over HASH256 of
 //                                        the preimage, its type byte 0x01, and the key, two direct pushes. Its script
@@ -123,6 +128,7 @@ import { parseEntry } from './entry.mjs'
 import { sha256, sha256d, toHex } from './sha256.mjs'
 import { readThread, NOT_ONE } from './thread-reader.mjs'
 import { JF_LIT } from './ops-jf.mjs'
+import { JF4 } from './ops-jf4.mjs'
 
 /**
  * What server/append.php refuses before it judges a tick: an entry over 100,000 bytes ('entry too large', 413), and an
@@ -560,9 +566,18 @@ function numberBytes(v) {
   do { o.push(Number(n & 0xffn)); n >>= 8n } while (n > 0n)
   return o
 }
+/** A number as JF 4 reads one: its lowest byte first, in the fewest bytes, the top bit of the last its sign. 0 is no bytes */
+function signedBytes(v) {
+  if (typeof v !== 'bigint' && !Number.isSafeInteger(v)) throw new WriterError('a number an input carries is a whole number, a bigint where it is past 2^53')
+  const n = BigInt(v), o = []
+  for (let x = n < 0n ? -n : n; x > 0n; x >>= 8n) o.push(Number(x & 0xffn))
+  if (o[o.length - 1] & 0x80) o.push(n < 0n ? 0x80 : 0)
+  else if (n < 0n) o[o.length - 1] |= 0x80
+  return o
+}
 /** What an input pushes: bytes as they are, a Uint8Array or an array of byte values; a number as a % input reads it */
-function inputBytes(v) {
-  if (typeof v === 'number' || typeof v === 'bigint') return numberBytes(v)
+function inputBytes(v, number = numberBytes) {
+  if (typeof v === 'number' || typeof v === 'bigint') return number(v)
   if (v instanceof Uint8Array) return v
   if (Array.isArray(v) && v.every(x => Number.isInteger(x) && x >= 0 && x <= 0xff)) return Uint8Array.from(v)
   throw new WriterError('an input is bytes, a Uint8Array or an array of byte values, or for a % input a whole number')
@@ -574,6 +589,15 @@ function bytePush(b) {
   const out = new Uint8Array(head.length + n)
   out.set(head); out.set(b, head.length)
   return out
+}
+
+/** JF 4's shortest push of some bytes: none, 1 to 16 and -1 are one byte each, then a direct push to 75 bytes, then PUSHDATA1, 2 and 4 */
+function jf4Push(b) {
+  const n = b.length, le = w => Array.from({ length: w }, (_, k) => (n >>> (8 * k)) & 0xff)
+  if (n === 0) return [0x00]
+  if (n === 1 && b[0] >= 1 && b[0] <= 16) return [0x50 + b[0]]
+  if (n === 1 && b[0] === 0x81) return [0x4f]
+  return [...(n <= 75 ? [n] : n <= 0xff ? [JF4.PUSHDATA1, n] : n <= 0xffff ? [JF4.PUSHDATA2, ...le(2)] : [JF4.PUSHDATA4, ...le(4)]), ...b]
 }
 
 /**
@@ -594,6 +618,17 @@ export const basicUnlock = (key, inputs = []) => {
     return out
   }
   unlock.size = size
+  return unlock
+}
+
+/**
+ * The unlocking script of a BASIC covenant in JF 4, SIGNED BY its owner: <signature over HASH256(preimage)>, then each
+ * INPUT in its order. Its size is known before anything is signed, as basicUnlock's is.
+ */
+export const jf4Unlock = (key, inputs = []) => {
+  const pushed = inputs.flatMap(v => jf4Push(inputBytes(v, signedBytes)))
+  const unlock = async pre => Uint8Array.from([...jf4Push(bytes(await key.sign(Uint8Array.from(sha256d(pre))))), ...pushed])
+  unlock.size = 1 + 64 + pushed.length
   return unlock
 }
 

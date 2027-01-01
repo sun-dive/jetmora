@@ -54,6 +54,11 @@
 //   basicSv   a covenant BASIC 1.3 beta compiles for a thread (VERSION SV 1, basic/basic-sv-1.3-beta.mjs): transferred
 //             by its holder; made ready before its NOT BEFORE tick index, refused here and never sent; then at it, by
 //             the new holder. Both land, and read back with PHP's verdicts
+//   basicJf4  a covenant basic/basic-jf4.mjs compiles (VERSION JF 4), its owner's key in its state, with two INPUTs: the
+//             script jf4Unlock(key, inputs) makes is byte for byte the compiler's covenantUnlock, at every length where the
+//             push changes form and for numbers of either sign, its size known before signing. Releases land and read back
+//             with PHP's verdicts; another key's signature, other code than the next output names, and a number left out
+//             are refused here and never sent; an input neither bytes nor a whole number is refused
 //   JF 4      a thread only its owner can tick: on a host without JF 4's files the tick gets no verdict (501); with them
 //             deployed, resend() lands the very bytes, and its ticks land and read back. A value skipped is
 //             refused here and there in the same words. A lock of stdForth gets no verdict, here or there
@@ -77,6 +82,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { compileCovenant } from '../basic/basic-jf.mjs'
 import * as basicSv from '../basic/basic-sv-1.3-beta.mjs'
+import * as basicJf4 from '../basic/basic-jf4.mjs'
 import { sha256, sha256d } from './sha256.mjs'
 import { ripemd160 } from './ripemd160.mjs'
 import { tick, create, authorisedHashes, OTHER_VERSION } from './thread.mjs'
@@ -952,6 +958,46 @@ END IF
     const { judged, differ } = phpAgrees(rep)
     c.ok(judged === 2 && differ.length === 0, `each verdict is CovenantThread::judge's (${judged - differ.length}/${judged})`)
   },
+
+  async basicJf4(M, c) {
+    // each release carries its code and its number, and the next output holds the code's SHA-256 and that number
+    const SRC_JF4 = `VERSION JF 4
+DIM owner$32, code$32, rev%4
+INPUT bundle$, r%4
+SIGNED BY owner
+VERIFY r = rev + 1
+OUTPUT 0 = THIS TICKED WITH code = SHA256(bundle), rev = r
+`
+    const covOf = (rev, code) => basicJf4.compileCovenant(SRC_JF4, { state: { owner: [...OWNER.publicKey], code: [...code], rev } })
+    const COV = covOf(0, new Uint8Array(32)), run = n => Uint8Array.from({ length: n }, (_, k) => (k * 7 + 3) & 0xff)
+    // the script it makes, and the compiler's, for the same signature and inputs
+    const pre = utf8('a preimage'), signature = [...await OWNER.sign(Uint8Array.from(sha256d(pre)))], unlike = []
+    const held = [...[0, 2, 75, 76, 255, 256, 65535, 65536, 70000].map(run), ...Array.from({ length: 256 }, (_, b) => Uint8Array.of(b))]
+    const numbers = [0, 1, -1, 16, 17, 127, 128, -127, -128, 255, 256, -256, 32767, 32768, -32768, 2 ** 31, 2 ** 53 - 1, 1 - 2 ** 53, 2n ** 63n, -(2n ** 200n)]
+    for (const [b, n] of [...held.map(b => [b, 7]), ...numbers.map(n => [run(3), n])]) {
+      const u = M.jf4Unlock(OWNER, [b, n]), mine = await u(pre), theirs = basicJf4.covenantUnlock(COV, { signature, inputs: { bundle: [...b], r: n } })
+      if (!same(mine, theirs) || u.size !== mine.length) unlike.push(`${b.length} bytes and ${n}`)
+    }
+    c.ok(unlike.length === 0, `jf4Unlock makes the compiler's covenantUnlock byte for byte, its size known before signing: ${held.length} byte strings and ${numbers.length} numbers${unlike.length ? `, but not ${unlike.slice(0, 3).join('; ')}` : ''}`)
+
+    const T = await thread('basic jf4', OWNER, { script: Uint8Array.from(COV.script) })
+    const release = (rev, code) => tip => ({ outputs: [{ value: tip.outputs[0].value + 1n, locking: Uint8Array.from(covOf(rev, sha256(code)).script) }] })
+    const bundle = run(33600), { w, t } = writerOf(M, T, { unlock: M.jf4Unlock(OWNER, [bundle, 1]) })
+    const r1 = await w.write(release(1, bundle))
+    c.ok(r1.status === 201 && r1.entry?.version === versionBuild('JF', 4), `a covenant compiled for JF 4: a release carrying 33,600 bytes of code and its number lands (${r1.status})`)
+    const small = utf8('release 2'), sent = t.appends(), next = { unlock: M.jf4Unlock(OWNER, [small, 2]) }, no = []
+    for (const [step, unlock] of [[release(2, small), M.jf4Unlock(OTHER, [small, 2])], [release(2, utf8('other code')), next.unlock], [release(2, small), M.jf4Unlock(OWNER, [small])], [release(3, small), M.jf4Unlock(OWNER, [small, 3])]])
+      no.push(await thrown(() => w.write(step, { unlock })))
+    c.ok(no.every(e => e instanceof M.TickRefused) && t.appends() === sent,
+         `signed by another key, other code than the next output names, the number left out, a number skipped: each refused here and not sent (${no.map(e => e?.reason ?? e).join('; ')})`)
+    const odd = await Promise.all(['74ab', {}, true, null, [1, 256], 0.5, 2 ** 53, new ArrayBuffer(2)].map(x => thrown(() => M.jf4Unlock(OWNER, [x]))))
+    c.ok(odd.every(e => e instanceof M.WriterError), `an input neither bytes nor a whole number is refused, never pushed as other bytes (${odd.map(e => e?.constructor.name ?? 'pushed').join(', ')})`)
+    const r2 = await w.write(release(2, small), next)
+    c.ok(r2.status === 201, `and the next release lands (${r2.status})`)
+    const rep = await M.readThread(SERVICE, T.id), { judged, differ } = phpAgrees(rep)
+    c.ok(rep.count === 2 && rep.complete && rep.ticks.every(x => x.link === true && x.verdict?.accepted === true) && judged === 2 && differ.length === 0,
+         `read back: two releases, each linked and accepted, each verdict CovenantThread::judge's (${judged - differ.length}/${judged})`)
+  },
 }
 
 /** The nVersion a tick's bytes name: their first four bytes, little-endian */
@@ -1076,6 +1122,12 @@ console.log('\n── mutants: the modules altered in copies; each copy must fai
     ['thread-writer.mjs', 'resend() sends one tick, and does not walk on', '      if (!a.landed) break', '      break', ['putback']],
     ['thread-writer.mjs', 'basicUnlock leaves the inputs out', 'const parts = [push(sig), push(bytes(key.publicKey)), ...carried]', 'const parts = [push(sig), push(bytes(key.publicKey))]', ['inputs']],
     ['thread-writer.mjs', 'basicUnlock\'s size leaves the inputs out', ' + carried.reduce((n, b) => n + b.length, 0)', '', ['inputs']],
+    ['thread-writer.mjs', 'jf4Unlock leaves the inputs out', 'sha256d(pre))))), ...pushed])', 'sha256d(pre)))))])', ['basicJf4']],
+    ['thread-writer.mjs', 'jf4Unlock\'s size leaves the inputs out', 'unlock.size = 1 + 64 + pushed.length', 'unlock.size = 1 + 64', ['basicJf4']],
+    ['thread-writer.mjs', 'jf4Push: 76 bytes as a direct push', 'n <= 75 ? [n]', 'n <= 76 ? [n]', ['basicJf4']],
+    ['thread-writer.mjs', 'jf4Push: -1 in two bytes', '  if (n === 1 && b[0] === 0x81) return [0x4f]\n', '', ['basicJf4']],
+    ['thread-writer.mjs', 'signedBytes: a negative number whose top bit is set loses its sign', 'o.push(n < 0n ? 0x80 : 0)', 'o.push(0)', ['basicJf4']],
+    ['thread-writer.mjs', 'signedBytes: a negative number whose top bit is clear loses its sign', '  else if (n < 0n) o[o.length - 1] |= 0x80\n', '', ['basicJf4']],
     ['thread-writer.mjs', 'svUnlock: BSV\'s type byte, 0x41', 'sha256(pre)))), 0x01]', 'sha256(pre)))), 0x41]', ['sv']],
     ['thread-writer.mjs', 'svUnlock signs the preimage, not SHA-256 of it', 'key.sign(Uint8Array.from(sha256(pre)))', 'key.sign(Uint8Array.from(pre))', ['sv']],
     ['thread-writer.mjs', 'svUnlock leaves the key out', 'return Uint8Array.from([sig.length, ...sig, pub.length, ...pub])', 'return Uint8Array.from([sig.length, ...sig])', ['sv']],
