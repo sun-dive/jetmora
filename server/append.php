@@ -156,7 +156,7 @@ final class Appender
         //   declares none), or a library it needs, says so and records nothing, so no tick is refused here and
         //   accepted on another host.
         try { $v = CovenantThread::judge($tick, 0, $spent['locking'], $spent['value']); }
-        catch (VersionError | JfHostError $e) { return new AppendResult(false, null, 'no verdict: ' . $e->getMessage(), 501); }
+        catch (VersionError | JfHostError | Jf4HostError $e) { return new AppendResult(false, null, 'no verdict: ' . $e->getMessage(), 501); }
         if ($v['accepted']) return null;
         return new AppendResult(false, null, 'the script refused this tick', 422,
                                 $v['error'] ?? 'the script did not end with exactly one non-zero item');

@@ -84,8 +84,8 @@
 //   pending() → { hash, bytes, step, index } | null   the successor recorded for the tip, without sending it
 // write() and resend() run one at a time per writer. They THROW when nothing was sent:
 //     TickRefused (reason, reasonBytes)   the script refuses the tick, so it is not sent
-//     NoVerdict                           the judge cannot judge it here (VersionError, JfHostError, SvCryptoError),
-//                                         or the lock it spends declares no version, so it is not sent
+//     NoVerdict                           the judge cannot judge it here (VersionError, JfHostError, Jf4HostError,
+//                                         SvCryptoError), or the lock it spends declares no version, so it is not sent
 //     ServiceLimit (limit)                the service could not store it: 'entryBytes' or 'signatures'
 //     TipAlreadyAdvanced (record)         another successor of this output is recorded
 //     TipRolledBack (mine, tip)           from open(): this writer's newest confirmed tick is not in the thread
@@ -118,7 +118,7 @@
 //                                        checked in the unlocking script, needs an unlock of its own
 // A ledger is { get(key), update(key, fn) }: update calls fn(record or null) once, synchronously, and stores what it
 // returns (null deletes), atomically. Records are plain objects of strings and numbers.
-import { tick, judge, declaredVersion, jfCrypto, VersionError, JfHostError, SvCryptoError, AUTH_V1_KEYS, AUTH_V2_HASHES } from './thread.mjs'
+import { tick, judge, declaredVersion, jfCrypto, VersionError, JfHostError, Jf4HostError, SvCryptoError, AUTH_V1_KEYS, AUTH_V2_HASHES } from './thread.mjs'
 import { parseEntry } from './entry.mjs'
 import { sha256, sha256d, toHex } from './sha256.mjs'
 import { readThread, NOT_ONE } from './thread-reader.mjs'
@@ -136,7 +136,7 @@ export class WriterError extends Error {}
 export class TickRefused extends WriterError {
   constructor(reason, reasonBytes, built) { super(`the script refuses this tick: ${reason}`); this.reason = reason; this.reasonBytes = reasonBytes; this.tick = built }
 }
-/** The judge has no verdict here (VersionError, JfHostError or SvCryptoError), so the tick was not sent. */
+/** The judge has no verdict here (VersionError, JfHostError, Jf4HostError or SvCryptoError), so the tick was not sent. */
 export class NoVerdict extends WriterError {
   constructor(message, cause) { super(`no verdict: ${message}`); this.cause = cause }
 }
@@ -386,7 +386,7 @@ export class ThreadWriter {
     try { v = await judge(built.entry, 0, spent.locking, spent.value, this.crypto) }
     catch (e) {
       if (fresh) await this.#takeBack(key, next)
-      if (e instanceof VersionError || e instanceof JfHostError || e instanceof SvCryptoError) throw new NoVerdict(e.message, e)
+      if (e instanceof VersionError || e instanceof JfHostError || e instanceof Jf4HostError || e instanceof SvCryptoError) throw new NoVerdict(e.message, e)
       throw e
     }
     if (!v.accepted) {

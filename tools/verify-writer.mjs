@@ -54,6 +54,9 @@
 //   basicSv   a covenant BASIC 1.3 beta compiles for a thread (VERSION SV 1, basic/basic-sv-1.3-beta.mjs): transferred
 //             by its holder; made ready before its NOT BEFORE tick index, refused here and never sent; then at it, by
 //             the new holder. Both land, and read back with PHP's verdicts
+//   JF 4      a thread only its owner can tick: on a host without JF 4's files the tick gets no verdict (501); with them
+//             beside the service, resend() lands the very bytes, and its ticks land and read back. A value skipped is
+//             refused here and there in the same words. A lock of stdForth gets no verdict, here or there
 //   pins      SERVICE_LIMITS and the reader's words held to server/append.php's source
 //   layers    the cross-thread attack against copies with each of its two guards taken out: either one alone holds
 //   mutants   the writer, the reader, the client and tick() altered in copies: each copy must fail a scenario above
@@ -81,6 +84,7 @@ import { serializeEntry, varint } from './entry.mjs'
 import { preimage } from './preimage.mjs'
 import { versionBuild } from './dispatch.mjs'
 import { JF_LIT, JF_WORD } from './ops-jf.mjs'
+import { JF4 } from './ops-jf4.mjs'
 import { jfCrypto } from './jf-crypto.mjs'
 import { runFolder } from './run-folder.mjs'
 
@@ -973,6 +977,39 @@ console.log('\n── the SV set: an SV tick, on a host without the set and on t
   ok(r?.status === 201 && same(r.bytes, a.bytes), `the set deployed: resend() lands the very bytes it sent (${r?.status})`)
   const b = await w.write(bump(1))
   ok(b.status === 201, `and the next SV tick lands (${b.status})`)
+}
+
+// ── JF 4: on a host without its files, no verdict; with them beside the service, resend() lands, and so do ticks ──
+console.log('\n── JF 4: a tick on a host without its files, and with them beside the service ──')
+{
+  const J = JF4, files = ['interpreter-jf4.php', 'number-jf4.php', 'ops-jf4.php'], at = f => join(DOCROOT, 'threads', f)
+  // its owner's signature and nothing else; the next output this lock, its value and the tick's nSequence one more
+  const lock = Uint8Array.from([J.VER, 4, 0, 0x4a, 0x46, J.DEPTH, 0x51, J.NUMEQUALVERIFY, 32, ...OWNER.publicKey, J.PREIMAGE, J.HASH256, J['ED25519-CHECKSIGVERIFY'],
+    J.TXVALUE, J['1+'], 0x58, J.NUM2BIN, J.SCRIPTCODE, J.CAT, J.HASH256, J['OUTPUTS-HASH'], J.EQUALVERIFY, J.NSEQUENCE, J.TXVALUE, J['1+'], J['=']])
+  for (const f of files) rmSync(at(f), { force: true })
+  const T = await thread('jf4 first', OWNER, { script: lock })
+  const { w, t } = writerOf(REAL, T, { unlock: signedUnlock(OWNER) })
+  const a = await w.write(counter)
+  ok(a.status === 501 && /does not ship interpreter-jf4\.php/.test(a.error ?? ''), `a host without JF 4: judged here and sent, the tick gets no verdict there (${a.status}: ${a.error})`)
+  for (const f of files) copyFileSync(join(HERE, '../server', f), at(f))
+  const r = await w.resend()
+  ok(r?.status === 201 && same(r.bytes, a.bytes), `its files put there: resend() lands the very bytes it sent (${r?.status})`)
+  const st = []
+  for (let k = 0; k < 3; k++) st.push((await w.write(counter)).status)
+  ok(st.every(s => s === 201), `and the next three ticks land (${st.join(' ')})`)
+  const sent = t.appends(), e = await thrown(() => w.write(skip))
+  const b = e instanceof REAL.TickRefused ? await SERVICE.append(T.id, e.tick.bytes, OWNER.publicKey, await OWNER.sign(e.tick.bytes)) : null
+  ok(t.appends() === sent && b?.status === 422 && hex(b.reasonBytes) === hex(e.reasonBytes),
+     `a value skipped: refused here and not sent, and the service, sent it straight, refuses it in the same words: "${b?.reason}"`)
+  const rep = await REAL.readThread(SERVICE, T.id), { judged, differ } = phpAgrees(rep)
+  ok(rep.count === 4 && rep.complete && rep.ticks.every(x => x.link === true && x.verdict?.accepted === true) && same(rep.tip.hash, w.tip.hash) && judged === 4 && differ.length === 0,
+     `read back: four ticks, each linked and accepted, each verdict CovenantThread::judge's (${judged - differ.length}/${judged})`)
+  // a word of stdForth, which no host here runs: no verdict, here or there
+  const F = await thread('jf4 stdForth', OWNER, { script: Uint8Array.from([J.VER, 4, 0, 0x4a, 0x46, 0x51, J.INVOKE]) })
+  const o = writerOf(REAL, F, { unlock: signedUnlock(OWNER) }), n = await thrown(() => o.w.write(counter))
+  const built = await tick(F.id, 0, F.script, 0n, [{ value: 1n, locking: F.script }], 1, signedUnlock(OWNER), versionBuild('JF', 4))
+  const c = await SERVICE.append(F.id, built.bytes, OWNER.publicKey, await OWNER.sign(built.bytes))
+  ok(n instanceof REAL.NoVerdict && o.t.appends() === 0 && c.status === 501 && c.error === n.message, `a lock of stdForth: no verdict here, and none there (${c.status}: ${c.error})`)
 }
 
 for (const [name, run] of Object.entries(SCENARIOS)) {

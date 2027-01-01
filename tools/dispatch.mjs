@@ -11,12 +11,14 @@
 // dispatches anywhere.
 //
 // ⚠ What JavaScript carries is not what PHP carries, and the registry says so. JF revision 3 judges ticks here, by
-//   tools/interpreter-jf.mjs's verifyTick, and SV revision 1 by tools/interpreter-sv.mjs's. BT is registered under the
+//   tools/interpreter-jf.mjs's verifyTick, JF revision 4 by tools/interpreter-jf4.mjs's, and SV revision 1 by
+//   tools/interpreter-sv.mjs's. BT is registered under the
 //   name PHP registers it by, without a judge, so judging under it answers "InterpreterBT does not judge ticks": no
 //   verdict, as on a host without the set. tools/interpreter.mjs is Bitcoin 0.1.3's and judges no tick; BT has a judge
 //   in neither language. A host whose PHP does not ship a set answers "this host does not ship interpreter-sv.php";
 //   either way it is no verdict, never a refusal.
 import { verifyTick } from './interpreter-jf.mjs'
+import { verifyTick as verifyJf4Tick } from './interpreter-jf4.mjs'
 import { verifyTick as verifySvTick } from './interpreter-sv.mjs'
 
 /** This host has no interpreter that judges ticks for the nVersion asked for: no verdict, never a refusal. */
@@ -47,19 +49,27 @@ export function versionBuild(family, revision) {
 }
 
 // ── THE REGISTRY ─────────────────────────────────────────────────────────────────────────────────────────────────────
-/** family → { interpreter: { name, verifyTick? }, revisions }, in the order registered (an error lists them so) */
+/** family → revision → { interpreter: { name, verifyTick? }, ver }, in the order registered (an error lists them so) */
 const SETS = new Map()
+/** The byte VER is in a version whose set was not registered with another. */
+const VER_BYTE = 0xd1
 
 /**
  * Register an instruction set: a third party registers its family and ships its interpreter, touching nothing here.
  * @param {string} family two characters
  * @param {{name: string, verifyTick?: Function}} interpreter  verifyTick({ unlocking, lock, preimage, crypto }) when it judges ticks
- * @param {number[]} revisions which revisions of the family it implements
+ * @param {number[]} revisions which revisions of the family it implements. Another interpreter may have the others
+ * @param {number} ver the byte VER is in them: every lock written for them starts with it
  */
-export function registerSet(family, interpreter, revisions = [1]) {
+export function registerSet(family, interpreter, revisions = [1], ver = VER_BYTE) {
   if (typeof family !== 'string' || family.length !== 2) throw new VersionError('a family is exactly two characters')
-  SETS.set(family, { interpreter, revisions })
+  if (!SETS.has(family)) SETS.set(family, new Map())
+  for (const r of revisions) SETS.get(family).set(r, { interpreter, ver })
 }
+
+/** The byte VER is in the version an nVersion names, as its set registered it. ver_byte. */
+export const verByte = nVersion =>
+  SETS.get(String.fromCharCode((nVersion >>> 16) & 0xff, (nVersion >>> 24) & 0xff))?.get(nVersion & 0xffff)?.ver ?? VER_BYTE
 
 /**
  * The interpreter an nVersion names. ⛔ Never "the newest" or "ours": §6b forbids a verifier applying its own.
@@ -74,13 +84,14 @@ export function interpreterFor(nVersion) {
       'reinterpretable as a family.')
   }
   const f = v.family
-  const set = SETS.get(f)
-  if (set === undefined) {
+  const sets = SETS.get(f)
+  if (sets === undefined) {
     const known = SETS.size ? [...SETS.keys()].join(', ') : 'none'
     throw new VersionError(`no interpreter registered for family \`${f}\` (registered: ${known})`)
   }
-  if (!set.revisions.includes(v.revision))
-    throw new VersionError(`family \`${f}\` is registered, but not revision ${v.revision} (has: ${set.revisions.join(', ')})`)
+  const set = sets.get(v.revision)
+  if (set === undefined)
+    throw new VersionError(`family \`${f}\` is registered, but not revision ${v.revision} (has: ${[...sets.keys()].join(', ')})`)
   return set.interpreter
 }
 
@@ -88,3 +99,4 @@ export function interpreterFor(nVersion) {
 registerSet('SV', { name: 'InterpreterSV', verifyTick: verifySvTick }, [1])
 registerSet('BT', { name: 'InterpreterBT' }, [1])
 registerSet('JF', { name: 'InterpreterJF', verifyTick }, [3])   // revisions 1 and 2 never reached a thread and are not served
+registerSet('JF', { name: 'InterpreterJF4', verifyTick: verifyJf4Tick }, [4], 0x62)

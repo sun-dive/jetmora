@@ -68,7 +68,16 @@ ok($jf instanceof InterpreterJF, 'JF rev 1 dispatches to InterpreterJF');
 throws(fn() => interpreter_for(version_build('JZ', 1)), 'JZ is not registered — refused, not substituted');
 throws(fn() => interpreter_for(version_build('JF', 1)), 'JF revision 1 is not registered — refused');
 throws(fn() => interpreter_for(version_build('JF', 2)), 'JF revision 2 is not registered — refused');
-throws(fn() => interpreter_for(version_build('JF', 4)), 'JF revision 4 is not registered — refused');
+throws(fn() => interpreter_for(version_build('JF', 5)), 'JF revision 5 is not registered — refused');
+// Two revisions of one family, each with an interpreter of its own: neither stands in for the other.
+$jf4 = interpreter_for(version_build('JF', 4));
+ok($jf4 instanceof InterpreterJF4 && !$jf instanceof InterpreterJF4, 'JF rev 4 dispatches to InterpreterJF4, and rev 3 still to InterpreterJF');
+$said = null;
+try { interpreter_for(version_build('JF', 5)); } catch (VersionError $e) { $said = $e->getMessage(); }
+ok($said === 'family `JF` is registered, but not revision 5 (has: 3, 4)', "the words list every revision served: $said");
+ok(ver_byte(version_build('JF', 3)) === 0xd1 && ver_byte(version_build('JF', 4)) === 0x62 && ver_byte(version_build('SV', 1)) === 0xd1
+   && ver_byte(version_build('BT', 1)) === 0xd1 && ver_byte(version_build('JF', 5)) === 0xd1 && ver_byte(103) === 0xd1 && ver_byte(0xffffffff) === 0xd1,
+   'VER is 0x62 in JF rev 4, as its set registered it, and 0xd1 in every other version');
 
 // ★★★ THE POINT OF THE WHOLE SET MODEL, IN ONE ASSERTION:
 //     byte 0x7f is OP_SUBSTR under BT and OP_SPLIT under SV. The SAME SCRIPT must give DIFFERENT
@@ -103,6 +112,7 @@ echo "\n── a host that lacks what a tick needs gives no verdict (spec §3.3)
 $child = <<<'PHP'
 require $argv[1] . '/dispatch.php';
 require_once $argv[1] . '/interpreter-jf.php';
+require_once $argv[1] . '/interpreter-jf4.php';
 $what = function (callable $f): string {
   try { $v = $f(); return is_array($v) ? json_encode($v) : get_class($v); } catch (Throwable $e) { return get_class($e); }
 };
@@ -130,6 +140,11 @@ echo json_encode([
                                                        . '085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00')),
                                                        $ver . $push(hex2bin('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c'))
                                                        . $push("\x72") . chr(JF_WORD['ED25519-CHECKSIG']), null)),
+  // the same signature in JF rev 4, where VER is 62, and a number of 40 bytes squared, past what an int holds
+  'jf4'      => $what(fn() => InterpreterJF4::verifyTick($push(hex2bin('92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da'
+                                                       . '085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00')),
+                                                       "\x62\x04\x00\x4a\x46" . $push(hex2bin('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c'))
+                                                       . $push("\x72") . "\xd2" . $push(str_repeat("\x00", 39) . "\x01") . "\x76\x95\x82\x77", null)),
 ]);
 PHP;
 $proc = proc_open([PHP_BINARY, '-n', '-r', $child, '--', __DIR__], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
@@ -155,6 +170,8 @@ if (is_array($r) && !$r['sodium']) {
      "without ext/sodium, an ED25519-CHECKSIG of a zero key and signature is judged: refused → {$r['ed25519']}");
   ok($r['edsigned'] === '{"accepted":true,"stack":[-1]}',
      "without ext/sodium, a tick whose ED25519-CHECKSIG checks a real signature is accepted → {$r['edsigned']}");
+  ok($r['jf4'] === '{"accepted":true,"stack":["01","4f"],"steps":13}',
+     "without either, JF rev 4 checks the same signature and squares a number of 40 bytes, leaving 79 → {$r['jf4']}");
 } elseif (is_array($r))
   echo "  - skipped: this PHP has ext/sodium built in, so php -n cannot take it away\n";
 

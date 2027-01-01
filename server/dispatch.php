@@ -62,17 +62,27 @@ function version_build(string $family, int $revision): int
 // ⚠ `\0\0` is not registrable and cannot be: version_parse() returns it as a LEGACY version, never as a
 //   family, so an uninitialised field can never dispatch anywhere.
 
-/** @var array<string, array{file:string, class:string, revisions:int[]}> */
+/** @var array<string, array<int, array{file:string, class:string, ver:int}>> by family, then revision */
 $GLOBALS['JETMORA_SETS'] = [];
+/** The byte VER is in a version whose set was not registered with another. */
+const VER_BYTE = 0xd1;
 
 /**
  * Register an instruction set. A third party calls this and ships one file.
- * @param int[] $revisions which revisions of this family the module implements.
+ * @param int[] $revisions which revisions of this family the module implements. Another module may hold the others.
+ * @param int   $ver       the byte VER is in them: every lock written for them starts with it.
  */
-function register_set(string $family, string $file, string $class, array $revisions = [1]): void
+function register_set(string $family, string $file, string $class, array $revisions = [1], int $ver = VER_BYTE): void
 {
   if (strlen($family) !== 2) throw new VersionError('a family is exactly two characters');
-  $GLOBALS['JETMORA_SETS'][$family] = ['file' => $file, 'class' => $class, 'revisions' => $revisions];
+  foreach ($revisions as $r) $GLOBALS['JETMORA_SETS'][$family][$r] = ['file' => $file, 'class' => $class, 'ver' => $ver];
+}
+
+/** The byte VER is in the version an nVersion names, as its set registered it. */
+function ver_byte(int $nVersion): int
+{
+  $family = chr(($nVersion >> 16) & 0xff) . chr(($nVersion >> 24) & 0xff);
+  return $GLOBALS['JETMORA_SETS'][$family][$nVersion & 0xffff]['ver'] ?? VER_BYTE;
 }
 
 /**
@@ -96,11 +106,11 @@ function interpreter_for(int $nVersion): object
     $known = $sets ? implode(', ', array_keys($sets)) : 'none';
     throw new VersionError("no interpreter registered for family `$f` (registered: $known)");
   }
-  $set = $sets[$f];
-  if (!in_array($v['revision'], $set['revisions'], true)) {
+  $set = $sets[$f][$v['revision']] ?? null;
+  if ($set === null) {
     throw new VersionError(
       "family `$f` is registered, but not revision {$v['revision']} " .
-      '(has: ' . implode(', ', $set['revisions']) . ')');
+      '(has: ' . implode(', ', array_keys($sets[$f])) . ')');
   }
 
   // A host ships only the sets it serves: a registered set whose file is not here gives no verdict, and says
@@ -118,3 +128,4 @@ function interpreter_for(int $nVersion): object
 register_set('SV', __DIR__ . '/interpreter-sv.php', 'InterpreterSV', [1]);
 register_set('BT', __DIR__ . '/interpreter-bt.php', 'InterpreterBT', [1]);
 register_set('JF', __DIR__ . '/interpreter-jf.php', 'InterpreterJF', [3]);   // revisions 1 and 2 never reached a chain and are not served
+register_set('JF', __DIR__ . '/interpreter-jf4.php', 'InterpreterJF4', [4], 0x62);

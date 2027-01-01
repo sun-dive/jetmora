@@ -11,14 +11,20 @@
 //                                         | {noVerdict: class, message} | {thrown: class, message}, ...]
 //   php tools/judge-run.php sv-tick     [{unlocking, lock, preimage}, ...], preimage hex or null
 //                                       → InterpreterSV::verifyTick: [{accepted, stack?, error?} | {thrown: class, message}, ...]
+//   php tools/judge-run.php jf4-tick    [{unlocking, lock, preimage}, ...], preimage hex or null
+//                                       → InterpreterJF4::verifyTick, its error in hex: [{accepted, stack?, steps?, error?}
+//                                         | {noVerdict: class, message} | {thrown: class, message}, ...]
+//   php tools/judge-run.php jf4-time    the same ticks → [{ms, mb, accepted, steps?, error?}, ...]: the time each took, and
+//                                         the most memory held by then
 //   php tools/judge-run.php ecdsa       [{sig, pub, digest, trailing}, ...] → Secp256k1::verifyDigest: [bool, ...]
 //   php tools/judge-run.php ecdsa-sign  [{key, digest}, ...] → Secp256k1::sign and publicKey: [{sig, pub33, pub65}, ...]
 //   php tools/judge-run.php counter     → the hex of server/verify-wired.php's counter covenant, assembled from its source
-// noVerdict is VersionError or JfHostError: the two the service answers 501 for (server/append.php).
+// noVerdict is VersionError, JfHostError or Jf4HostError: what the service answers 501 for (server/append.php).
 declare(strict_types=1);
 require_once __DIR__ . '/../server/wallet/jetmora/thread.php';
 require_once __DIR__ . '/../server/interpreter-jf.php';
 require_once __DIR__ . '/../server/interpreter-sv.php';
+require_once __DIR__ . '/../server/interpreter-jf4.php';
 require_once __DIR__ . '/../server/secp256k1.php';
 require_once __DIR__ . '/../server/jf-asm.php';
 
@@ -51,7 +57,7 @@ foreach ($in as $c) {
         $v = CovenantThread::judge(CovenantEntry::decode(hex2bin($c['entry'])), $c['input'], hex2bin($c['lock']), hex2bin($c['value']));
         $out[] = isset($v['stack']) ? ['accepted' => $v['accepted'], 'stack' => array_map('strval', $v['stack'])]
                                     : ['accepted' => false, 'error' => bin2hex($v['error'])];
-      } catch (VersionError | JfHostError $x) {
+      } catch (VersionError | JfHostError | Jf4HostError $x) {
         $out[] = ['noVerdict' => get_class($x), 'message' => $x->getMessage()];
       } catch (Throwable $x) {
         $out[] = $thrown($x);
@@ -65,6 +71,26 @@ foreach ($in as $c) {
         $out[] = $thrown($x);
       }
       break;
+    case 'jf4-tick':
+      try {
+        $v = InterpreterJF4::verifyTick(hex2bin($c['unlocking']), hex2bin($c['lock']),
+                                        $c['preimage'] === null ? null : hex2bin($c['preimage']));
+        if (isset($v['error'])) $v['error'] = bin2hex($v['error']);      // a message written in a script may be any bytes
+        $out[] = $v;
+      } catch (Jf4HostError $x) {
+        $out[] = ['noVerdict' => get_class($x), 'message' => $x->getMessage()];
+      } catch (Throwable $x) {
+        $out[] = $thrown($x);
+      }
+      break;
+    case 'jf4-time':
+      [$u, $l, $p] = [hex2bin($c['unlocking']), hex2bin($c['lock']), hex2bin($c['preimage'])];
+      memory_reset_peak_usage();
+      $from = hrtime(true);
+      try { $v = InterpreterJF4::verifyTick($u, $l, $p); } catch (Throwable $x) { $v = ['accepted' => false, 'error' => $x->getMessage()]; }
+      $out[] = ['ms' => (hrtime(true) - $from) / 1e6, 'mb' => memory_get_peak_usage() / 1048576, 'accepted' => $v['accepted'],
+                'steps' => $v['steps'] ?? null] + (isset($v['error']) ? ['error' => bin2hex($v['error'])] : []);
+      break;
     case 'ecdsa':
       $out[] = Secp256k1::verifyDigest(hex2bin($c['sig']), hex2bin($c['pub']), hex2bin($c['digest']), (bool)($c['trailing'] ?? false));
       break;
@@ -74,7 +100,7 @@ foreach ($in as $c) {
                 'pub33' => bin2hex(Secp256k1::publicKey($key)), 'pub65' => bin2hex(Secp256k1::publicKey($key, false))];
       break;
     default:
-      fwrite(STDERR, "mode: preimage, judge, sv-tick, ecdsa, ecdsa-sign or counter\n"); exit(1);
+      fwrite(STDERR, "mode: preimage, judge, sv-tick, jf4-tick, jf4-time, ecdsa, ecdsa-sign or counter\n"); exit(1);
   }
 }
 echo json_encode($out);

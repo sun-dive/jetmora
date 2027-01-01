@@ -334,7 +334,7 @@ ok(same('IF a > b THEN p = 1 ELSE p = 2', 'IF a > b THEN\n p = 1\nELSE\n p = 2\n
 // ── the version ──────────────────────────────────────────────────────────────────────────────────────
 console.log('\n── the version the script declares, and an entry must name ──')
 const reg = JSON.parse(execFileSync('php', ['-r',
-  `require '${join(ROOT, 'server/dispatch.php')}'; echo json_encode(['jf' => $GLOBALS['JETMORA_SETS']['JF']['revisions'], 'v' => version_build('JF', ${JF_REVISION})]);`]).toString())
+  `require '${join(ROOT, 'server/dispatch.php')}'; echo json_encode(['jf' => array_keys($GLOBALS['JETMORA_SETS']['JF']), 'v' => version_build('JF', ${JF_REVISION})]);`]).toString())
 ok(reg.v === JF_NVERSION, `nVersion 0x${JF_NVERSION.toString(16)} is version_build('JF', ${JF_REVISION})`)
 ok(reg.jf.includes(JF_REVISION), `…and dispatch.php serves JF revision ${JF_REVISION}`)
 ok(progs.every(p => p.c.nVersion === JF_NVERSION) && compileCovenant(V + 'DIM owner$20\nx = 1', { state: { owner: new Array(20).fill(1) } }).nVersion === JF_NVERSION,

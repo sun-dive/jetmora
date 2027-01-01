@@ -131,7 +131,7 @@ ok($tip !== $genesis['id'], 'the tip moved — every link verified by the progra
 echo "\n── ★ the lock declares the version its code is written for ──\n";
 ok(substr($script, 0, 5) === "\xd1\x03\x00\x4a\x46" && CovenantThread::declaredVersion($script) === version_build('JF', 3),
    'the counter starts with its declaration, VER JF 3: D1 03 00 4A 46');
-ok(CovenantThread::VER === JF_WORD['VER'], sprintf("the byte the host reads the declaration by is the JF table's VER, 0x%02x", JF_WORD['VER']));
+ok(ver_byte(version_build('JF', 3)) === JF_WORD['VER'], sprintf("the byte the host reads the declaration by is the JF table's VER, 0x%02x", JF_WORD['VER']));
 // 41 → 42 is a tick the counter accepts: refused for its version alone, so the script never ran
 $jf2 = CovenantThread::tick($genesis['id'], 0, $script, pack('P', 41), [['value' => 42, 'locking' => $script]], 1,
                             fn(string $pre) => "\x01\x01", version_build('JF', 2));

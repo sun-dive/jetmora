@@ -39,11 +39,12 @@ import { sha1 } from './sha1.mjs'
 import { ripemd160 } from './ripemd160.mjs'
 import { verifyDigest } from './secp256k1.mjs'
 import { preimage } from './preimage.mjs'
-import { judge, jfCrypto, OTHER_VERSION, VER } from './thread.mjs'
+import { judge, jfCrypto, OTHER_VERSION } from './thread.mjs'
 import { NOT_ONE } from './thread-reader.mjs'
-import { versionBuild } from './dispatch.mjs'
+import { verByte, versionBuild } from './dispatch.mjs'
 import { serializeEntry, parseEntry, varint } from './entry.mjs'
 import { JF_WORD, JF_LIT, JF_SMALL0, JF_RESERVED0 } from './ops-jf.mjs'
+import { JF4 as JF4_WORD } from './ops-jf4.mjs'
 import { runFolder } from './run-folder.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = join(HERE, '..')
@@ -285,12 +286,12 @@ const push = b => b.length <= 72 ? [b.length, ...b] : b.length <= 255 ? [L.STR8,
 const pushAny = b => b.length <= 72 && chance(0.7) ? [b.length, ...b] : b.length <= 255 && chance(0.6) ? [L.STR8, b.length, ...b]
                    : [L.STR16, b.length & 0xff, b.length >> 8, ...b]
 /** The judge's answer in one form for both: a verdict, no verdict, or the caller's mistake */
-/** The errors that are no verdict: no interpreter for the version, or crypto this host lacks (JF's and SV's) */
-const NO_VERDICT = ['VersionError', 'JfHostError', 'SvCryptoError']
+/** The errors that are no verdict: no interpreter for the version, or what this host lacks (JF's, JF 4's and SV's) */
+const NO_VERDICT = ['VersionError', 'JfHostError', 'Jf4HostError', 'SvCryptoError']
 const normJs = async (j, c, crypto) => {
   try {
     const v = await j(parseEntry(unhex(c.entry)), c.input, unhex(c.lock), fromLe64(unhex(c.value)), crypto)
-    // a JF stack is cells, an SV stack byte strings, as PHP's judge gives them: decimal, and hex
+    // a JF 3 stack is cells, a JF 4 or SV stack byte strings, as PHP's judge gives them: decimal, and hex
     return v.stack ? { accepted: v.accepted, stack: v.stack.map(x => x instanceof Uint8Array ? hex(x) : String(x)) }
                    : { accepted: false, error: hex(v.errorBytes) }
   } catch (e) {
@@ -303,7 +304,7 @@ const kindOf = r => r.noVerdict ? `no verdict (${r.noVerdict})` : r.thrown ? `th
  *  by an error is one answer in either words: BSV script has no refusal of its own to carry, and each judge words the
  *  node's errors its own way (tools/verify-sv-tick.mjs holds the two to the same verdicts and steps). */
 const SV1 = versionBuild('SV', 1)
-const SV1_LOCK = hex(Uint8Array.of(VER, SV1 & 0xff, (SV1 >>> 8) & 0xff, (SV1 >>> 16) & 0xff, SV1 >>> 24))
+const SV1_LOCK = hex(Uint8Array.of(verByte(SV1), SV1 & 0xff, (SV1 >>> 8) & 0xff, (SV1 >>> 16) & 0xff, SV1 >>> 24))
 const OTHER_HEX = hex(new TextEncoder().encode(OTHER_VERSION))
 const agree = (js, c) => JSON.stringify(js) === JSON.stringify(c.php)
   || (c.lock.startsWith(SV1_LOCK) && js.accepted === false && c.php.accepted === false && !js.stack && !c.php.stack
@@ -419,8 +420,8 @@ const FIELDS = [['version', 4, 0], ['hashPrevouts', 32, 4], ['hashSequence', 32,
 const DIGEST = { SHA256: H('sha256'), SHA1: H('sha1'), RIPEMD160: H('ripemd160'), HASH160: b => H('ripemd160')(H('sha256')(b)), HASH256: b => H('sha256')(H('sha256')(b)) }
 const lit32 = n => [L.LIT32, n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, (n >>> 24) & 0xff]
 const u32le = n => [n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, n >>> 24]
-/** The lock's declaration, VER and a version: VER JF 3 */
-const declare = (v = versionBuild('JF', 3)) => [W.VER, ...u32le(v)]
+/** The lock's declaration, VER and a version: VER JF 3. VER is the byte that version has it at */
+const declare = (v = versionBuild('JF', 3)) => [verByte(v), ...u32le(v)]
 /** A random lock's declaration: VER JF 3 mostly; now and then a version nothing here judges, four random bytes, or none */
 const DECLARATIONS = [() => declare(versionBuild('JF', 2)), () => declare(versionBuild('JF', 4)), () => declare(versionBuild('SV', 1)),
                       () => declare(103), () => declare(0x62610003), () => [W.VER, ...rbytes(4)], () => []]
@@ -550,7 +551,7 @@ console.log('\n── crypto missing or broken: no verdict, never a refusal ─�
     for (const c of ALL) {
       const r = await normJs(judge, c, crypto)
       if (agree(r, c)) sameVerdict++
-      else if (['JfHostError', 'SvCryptoError'].includes(r.noVerdict) && !c.php.noVerdict) noVerdict++
+      else if (['JfHostError', 'Jf4HostError', 'SvCryptoError'].includes(r.noVerdict) && !c.php.noVerdict) noVerdict++
       else other.push(c.what)
     }
     ok(other.length === 0 && noVerdict > 0, `without ${drop.length === NAMES.length ? 'any crypto' : drop[0]}: ${sameVerdict} ticks get the same verdict, ${noVerdict} no verdict (JfHostError, SvCryptoError), ${other.length} anything else`
@@ -646,6 +647,16 @@ const DECLARE = []
   add('...the tick naming JF 3: refused for naming another version',
       [...declare(versionBuild('SV', 1)), 0x75, 0x51], 'another version')
   add('VER SV 1 and a lock BSV refuses, OP_DROP OP_DROP: judged, and refused', [...declare(versionBuild('SV', 1)), 0x75, 0x75], 'refused', versionBuild('SV', 1))
+  // JF 4: VER is 0x62 there, and a true item on top is all it asks
+  const JF4 = versionBuild('JF', 4)
+  add('VER JF 4, the tick naming JF 4: judged, and accepted', [...declare(JF4), 0x75, 0x51], 'accepted', JF4)
+  add('...two items left, the top one true: accepted', [...declare(JF4), 0x51], 'accepted', JF4)
+  add('...a false item left on top: refused', [...declare(JF4), 0x00], 'refused', JF4)
+  add('...the tick naming JF 3: refused for naming another version', [...declare(JF4), 0x75, 0x51], 'another version')
+  add('...a lock of stdForth, INVOKE: no verdict', [...declare(JF4), 0xbd], 'no verdict', JF4)
+  add('JF 4 behind JF 3\'s VER, D1 04 00 4A 46: no declaration', [W.VER, ...u32le(JF4), 0x75, 0x51], 'no verdict', JF4)
+  add('JF 3 behind JF 4\'s VER, 62 03 00 4A 46: no declaration', [0x62, ...u32le(JF3), ...body], 'no verdict')
+  add('SV 1 behind JF 4\'s VER, 62 01 00 53 56: no declaration', [0x62, ...u32le(versionBuild('SV', 1)), 0x75, 0x51], 'no verdict', versionBuild('SV', 1))
   add('VER 103, a legacy version', [...declare(103), ...body], 'no verdict', 103)
   add('VER and a family in lowercase', [...declare(0x62610003), ...body], 'no verdict', 0x62610003)
   add('VER a second time, after the first instruction: refused', [...declare(), W['2DROP'], ...declare(), W.TRUE], 'refused')
@@ -654,13 +665,13 @@ const DECLARE = []
   // pushes 1 and branches back to offset 0 until five items are held, then adds the three ones and drops the push
   add('a branch back to the declaration steps over it: a loop of three, then 3', [...declare(), small(1), W.DEPTH, small(5), W['<'],
       W['0BRANCH'], 3, 0, W.BRANCH, -15 & 0xff, 0xff, W['+'], W['+'], W.NIP, W.NIP], 'accepted')
-  ok(VER === W.VER, `the byte the judge reads the declaration by is the JF table's VER, 0x${W.VER.toString(16)}`)
+  ok(verByte(JF3) === W.VER && verByte(JF4) === JF4_WORD.VER, `the byte the judge reads each declaration by is VER in its set's table: 0x${W.VER.toString(16)} for JF 3, 0x${JF4_WORD.VER.toString(16)} for JF 4`)
   withPhp(DECLARE)
   for (const c of DECLARE) {
     const js = await normJs(judge, c), same = agree(js, c)
     const right = c.expect === 'another version' ? c.php.accepted === false && c.php.error === hex(utf8(OTHER_VERSION))
                 : c.expect === 'refused' ? c.php.accepted === false && c.php.error !== hex(utf8(OTHER_VERSION))
-                : c.expect === 'accepted' ? c.php.accepted === true : c.php.noVerdict === 'VersionError'
+                : c.expect === 'accepted' ? c.php.accepted === true : ['VersionError', 'Jf4HostError'].includes(c.php.noVerdict)
     ok(same && right, `${c.what}: ${kindOf(c.php)}${c.php.error ? `, "${Buffer.from(c.php.error, 'hex').toString('latin1')}"` : c.php.message ? `, ${c.php.message}` : ''}`
        + (same ? '' : ` · JS ${JSON.stringify(js).slice(0, 100)}`))
   }
@@ -748,7 +759,8 @@ const GRAPH = importGraph(HERE, 'thread.mjs')
     ['thread.mjs', 'judge: bytes decode refuses judged anyway', '  isCovenantEntry(entry)\n', ''],
     ['thread.mjs', 'judge: the engine the tick names run, not the one its lock declares', 'const vm = interpreterFor(declared)', 'const vm = interpreterFor(entry.version)'],
     ['thread.mjs', 'judge: a tick naming another version than its lock declares, run anyway', '  if (entry.version !== declared) return', '  if (false) return'],
-    ['thread.mjs', 'judge: a lock that does not start with VER read as declaring a version', '  if (lock.length < 5 || lock[0] !== VER) throw', '  if (false) throw'],
+    ['thread.mjs', 'judge: a lock that does not start with VER read as declaring a version', '  if (lock.length < 5 || lock[0] !== verByte(version)) throw', '  if (false) throw'],
+    ['thread.mjs', 'judge: either VER read as declaring any version', 'lock[0] !== verByte(version)', '![0xd1, 0x62].includes(lock[0])'],
     ['interpreter-jf.mjs', 'SCRIPTCODE: the field without its length prefix', "'SCRIPTCODE': [104, -52]", "'SCRIPTCODE': [105, -52]"],
     ['interpreter-jf.mjs', 'TXVALUE: 4 bytes, not 8', "'TXVALUE': [-52, -44]", "'TXVALUE': [-52, -48]"],
     ['interpreter-jf.mjs', 'a jump that lands inside an instruction, run', 'if (starts[to] !== 1) throw', 'if (false) throw'],
@@ -836,7 +848,7 @@ window.done = (async () => {
       out.push(v.stack ? { accepted: v.accepted, stack: v.stack.map(x => x instanceof Uint8Array ? hex(x) : String(x)) } : { accepted: false, error: hex(v.errorBytes) })
     } catch (e) {
       const name = e?.constructor?.name
-      out.push(['VersionError', 'JfHostError', 'SvCryptoError'].includes(name) ? { noVerdict: name, message: e.message } : { thrown: name, message: e?.message })
+      out.push(['VersionError', 'JfHostError', 'Jf4HostError', 'SvCryptoError'].includes(name) ? { noVerdict: name, message: e.message } : { thrown: name, message: e?.message })
     }
   }
   return { out, node: typeof process !== 'undefined', agent: navigator.userAgent, ms: performance.now() - t0 }

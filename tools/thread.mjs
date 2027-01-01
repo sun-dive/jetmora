@@ -20,13 +20,14 @@
 //       first what CovenantEntry::decode refuses before PHP's judge ever sees an entry: an input with no unlocking script,
 //       an output with no locking script, a tick reference that is not 32 bytes. Each is CovenantEntryError, thrown, as
 //       decode throws it: no verdict. Then rules 1 and 2 of spec §3.3:
-//         1  the lock's declaration names the interpreter (declaredVersion, tools/dispatch.mjs); JF revision 3 and SV
-//            revision 1 are the ones that judge. The entry's nVersion must be that version, or the tick is refused with
-//            OTHER_VERSION, its script never run
+//         1  the lock's declaration names the interpreter (declaredVersion, tools/dispatch.mjs); JF revisions 3 and 4
+//            and SV revision 1 are the ones that judge. The entry's nVersion must be that version, or the tick is
+//            refused with OTHER_VERSION, its script never run
 //         2  the preimage is built HERE, from the entry and the output it spends (tools/preimage.mjs), never taken from
 //            the caller: OP_PUSH_TX is secure only because the verifier recomputes it
-//       and that interpreter's verifyTick judges the rest: tools/interpreter-jf.mjs JF 3's rules 3 to 5, 7 and 8, and
-//       tools/interpreter-sv.mjs SV 1's table, from what its signatures sign to its 5,000 steps.
+//       and that interpreter's verifyTick judges the rest: tools/interpreter-jf.mjs JF 3's rules 3 to 5, 7 and 8,
+//       tools/interpreter-jf4.mjs JF 4's, and tools/interpreter-sv.mjs SV 1's table, from what its signatures sign to
+//       its 5,000 steps.
 //   appendSighash(entryBytes) → SHA-256 of the entry bytes: what a secp256k1 append key signs. An Ed25519 append key
 //       signs the entry bytes themselves (server/append.php).
 // Bytes are Uint8Array or arrays of numbers on the way in, Uint8Array on the way out; a value is a u64, a bigint or a
@@ -44,6 +45,7 @@
 //                   VersionError, the same words)
 //     JfHostError   a crypto function the script needs was not supplied, or failed: a host fault is never a verdict
 //     SvCryptoError the same, for a tick of the SV set (tools/interpreter-sv.mjs)
+//     Jf4HostError  the same, for a tick of JF 4 (tools/interpreter-jf4.mjs), and a word of JF 4 this host does not run
 //   so no tick is refused in a page and accepted by the host, or the other way round, because one of them lacks a library.
 //     CovenantEntryError  bytes that are not a covenant entry (above): the service answers 400 for them, and judges nothing
 //   A PreimageError or a RangeError is the caller's mistake: no such input, or a value that is not a u64.
@@ -55,15 +57,16 @@
 //   every case. A caller may pass another. Before the script runs, a crypto that is not an object, or a member that is
 //   not a function, is JfHostError. Each function given is wrapped, so that while the script runs, a hash that throws or
 //   gives the wrong number of bytes, or a verify that throws, is JfHostError too, never a verdict.
-import { interpreterFor, versionBuild, VersionError } from './dispatch.mjs'
+import { interpreterFor, verByte, versionBuild, VersionError } from './dispatch.mjs'
 import { preimage, PreimageError } from './preimage.mjs'
 import { serializeEntry } from './entry.mjs'
 import { sha256, sha256d } from './sha256.mjs'
 import { JfHostError } from './interpreter-jf.mjs'
+import { Jf4HostError } from './interpreter-jf4.mjs'
 import { SvCryptoError } from './interpreter-sv.mjs'
 import { jfCrypto } from './jf-crypto.mjs'
 
-export { VersionError, JfHostError, SvCryptoError, PreimageError, jfCrypto }
+export { VersionError, JfHostError, Jf4HostError, SvCryptoError, PreimageError, jfCrypto }
 
 /** A genesis or a tick that cannot be built: CovenantThread's ThreadError. */
 export class ThreadError extends Error {}
@@ -175,24 +178,21 @@ export async function tick(prevEntryHash, prevIndex, prevLocking, prevValue, out
 export const appendSighash = entryBytes => Uint8Array.from(sha256(bytes(entryBytes)))
 
 // ── judging a tick ──────────────────────────────────────────────────────────────────────────────────────────────────
-/**
- * VER, the byte every lock starts with: the lock's declaration of the version its code is written for, its four bytes
- * after it as an entry's nVersion carries them (D1 03 00 4A 46 for JF 3). The host reads it before it runs anything, so
- * it is the same byte in every version. CovenantThread::VER.
- */
-export const VER = 0xd1
 /** A tick that names another version than its lock declares: refused, its script never run. CovenantThread::OTHER_VERSION. */
 export const OTHER_VERSION = 'the tick does not name the version its lock declares'
 
 /**
- * The version a lock declares: the four bytes after VER, read as an nVersion is read. CovenantThread::declaredVersion.
+ * The version a lock declares: the four bytes after VER, read as an nVersion is read: D1 03 00 4A 46 is JF 3, and
+ * 62 04 00 4A 46 JF 4, VER being the byte that version has it at (tools/dispatch.mjs's verByte).
+ * CovenantThread::declaredVersion.
  * @param {Uint8Array|number[]} lock
  * @returns {number} the nVersion, a u32
- * @throws {VersionError} when it declares none: it is shorter than five bytes, or does not start with VER
+ * @throws {VersionError} when it declares none: it is shorter than five bytes, or does not start with that version's VER
  */
 export function declaredVersion(lock) {
-  if (lock.length < 5 || lock[0] !== VER) throw new VersionError('the lock declares no version: it does not start with VER and four version bytes')
-  return (lock[1] | (lock[2] << 8) | (lock[3] << 16) | (lock[4] << 24)) >>> 0
+  const version = (lock[1] | (lock[2] << 8) | (lock[3] << 16) | (lock[4] << 24)) >>> 0
+  if (lock.length < 5 || lock[0] !== verByte(version)) throw new VersionError('the lock declares no version: it does not start with VER and four version bytes')
+  return version
 }
 
 /**
@@ -202,9 +202,9 @@ export function declaredVersion(lock) {
  * @param {Uint8Array|number[]} prevLocking    the spent output's locking script
  * @param {bigint|number} prevValue            the spent output's value, a u64 (parseEntry gives it as a bigint)
  * @param {object} [crypto]                    { sha256, sha1, ripemd160, ed25519Verify, ecdsaVerify }; tools/jf-crypto.mjs
- * @returns {Promise<{accepted: boolean, stack?: bigint[], error?: string, errorBytes?: Uint8Array}>}
+ * @returns {Promise<{accepted: boolean, stack?: bigint[]|Uint8Array[], error?: string, errorBytes?: Uint8Array}>}
  *   verifyTick's verdict, or OTHER_VERSION's refusal: a refusal's errorBytes are the bytes the PHP judge's error carries.
- * @throws {CovenantEntryError|VersionError|JfHostError|SvCryptoError} no verdict.  @throws {PreimageError|RangeError} the caller's mistake.
+ * @throws {CovenantEntryError|VersionError|JfHostError|Jf4HostError|SvCryptoError} no verdict.  @throws {PreimageError|RangeError} the caller's mistake.
  */
 export async function judge(entry, inputIndex, prevLocking, prevValue, crypto = jfCrypto) {
   isCovenantEntry(entry)

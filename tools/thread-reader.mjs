@@ -30,12 +30,12 @@
 //         link         true, false (a broken link), or null: not checked, because the body before it is pruned
 //         spent        { locking, value }: the output it was judged against, or null when it was not judged
 //         verdict      { accepted: true, stack } | { accepted: false, reason, reasonBytes, stack? } (the script refused
-//                      it; the stack when the run ended without the verdict its version asks for: JF's exactly one
-//                      non-zero item, in append.php's words, or SV's true item on top, in the SV judge's)
+//                      it; the stack when the run ended without the verdict its version asks for: JF 3's exactly one
+//                      non-zero item, in append.php's words, or JF 4's and SV's true item on top, in their judge's)
 //                      | { accepted: false, reason, ran: false } (it spends an output the tick before does not have:
 //                      the service's words, "the tip has no output N to spend") | { noVerdict, message } (VersionError,
-//                      JfHostError or SvCryptoError, the PHP judge's words for the first) | null when it could not be
-//                      judged, and `why` says why
+//                      JfHostError, Jf4HostError or SvCryptoError, the PHP judge's words for the first) | null when it
+//                      could not be judged, and `why` says why
 //     report.gaps      [{ position, seq }]: each pruned body. Its tick cannot be checked, and nor can the link of the
 //                      tick after it, nor that tick's script: the output it spends is in the pruned body
 //     report.problems  [{ position, seq, kind, detail }], kind one of
@@ -79,7 +79,7 @@
 //     report.next      the seq the next older page is read before; null once this page reaches the genesis
 import { parseEntry, assertCanonical } from './entry.mjs'
 import { sha256d } from './sha256.mjs'
-import { judge, jfCrypto, VersionError, JfHostError, SvCryptoError } from './thread.mjs'
+import { judge, jfCrypto, VersionError, JfHostError, Jf4HostError, SvCryptoError } from './thread.mjs'
 
 /** server/append.php's reason when a run ends without exactly one non-zero item: the writer gives the same words */
 export const NOT_ONE = 'the script did not end with exactly one non-zero item'
@@ -237,7 +237,7 @@ async function check(position, seq, b, before, crypto, report) {
                      : v.stack !== undefined ? { accepted: false, stack: v.stack, reason: v.error ?? NOT_ONE, reasonBytes: v.errorBytes ?? new TextEncoder().encode(NOT_ONE) }
                      : { accepted: false, reason: v.error, reasonBytes: v.errorBytes }
       } catch (x) {
-        if (!(x instanceof VersionError || x instanceof JfHostError || x instanceof SvCryptoError)) throw x
+        if (!(x instanceof VersionError || x instanceof JfHostError || x instanceof Jf4HostError || x instanceof SvCryptoError)) throw x
         tick.verdict = { noVerdict: x.constructor.name, message: x.message }
       }
       if (tick.verdict.noVerdict) problem('no verdict', tick.verdict.message)
