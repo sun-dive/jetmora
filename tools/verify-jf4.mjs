@@ -14,13 +14,13 @@
 //   the limits      at each limit, and one past it
 //   at random       programs nobody wrote, with IFs, loops and definitions, and scripts of any bytes at all
 //   the SV set      what can run on both gets the same verdict and leaves the same stack there
-// Programs are in Forth: a word, a number, $ and hex for a push of bytes, # and hex for raw bytes, and name: for where a
-// definition starts, which CALL name calls.
+// Programs are in Forth, as tools/forth-jf4.mjs writes it.
 import { execFile, execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign as nodeSign } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { JF4, jf4Name } from './ops-jf4.mjs'
+import { forth, covenant, number, push, numberBytes } from './forth-jf4.mjs'
 import { verifyTick, readCovenant, JF4_DECLARATION, Jf4HostError } from './interpreter-jf4.mjs'
 import { preimage as preimageOf } from './preimage.mjs'
 import { versionBuild } from './dispatch.mjs'
@@ -46,42 +46,6 @@ function group(what, run) {
 }
 
 // ── programs ─────────────────────────────────────────────────────────────────────────────────────────────────────────
-/** A number's shortest bytes. */
-function numberBytes(v) {
-  v = BigInt(v)
-  if (v === 0n) return []
-  const b = [], neg = v < 0n
-  for (let m = neg ? -v : v; m > 0n; m >>= 8n) b.push(Number(m & 0xffn))
-  if (b.at(-1) & 0x80) b.push(neg ? 0x80 : 0)
-  else if (neg) b[b.length - 1] |= 0x80
-  return b
-}
-/** A push of these bytes, in the shortest form. */
-function push(b) {
-  const n = b.length
-  return [...(n <= 75 ? [n] : n <= 0xff ? [0x4c, n] : n <= 0xffff ? [0x4d, n & 0xff, n >> 8]
-    : [0x4e, n & 0xff, (n >> 8) & 0xff, (n >> 16) & 0xff, n >>> 24]), ...b]
-}
-const number = v => v === 0n || v === 0 ? [0] : v >= 1 && v <= 16 ? [0x50 + Number(v)] : BigInt(v) === -1n ? [0x4f] : push(numberBytes(v))
-/** Forth to bytes, as they stand in a script from byte `at`. */
-function forth(text, at = JF4_DECLARATION.length) {
-  const out = [], marks = {}, calls = []
-  const words = text.trim().split(/\s+/).filter(Boolean)
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i]
-    if (w === 'CALL' && /^[a-z]\w*$/.test(words[i + 1] ?? '')) { calls.push([out.length, words[++i]]); out.push(JF4.CALL, 2, 0, 0) }
-    else if (w in JF4) out.push(JF4[w])
-    else if (/^-?\d+$/.test(w)) out.push(...number(BigInt(w)))
-    else if (w[0] === '$') out.push(...push(unhex(w.slice(1))))
-    else if (w[0] === '#') out.push(...unhex(w.slice(1)))
-    else if (/^[a-z]\w*:$/.test(w)) marks[w.slice(0, -1)] = at + out.length
-    else throw new Error(`not Forth: ${w}`)
-  }
-  for (const [p, name] of calls) { out[p + 2] = marks[name] & 0xff; out[p + 3] = marks[name] >> 8 }
-  return out
-}
-/** A covenant: the declaration, then this Forth, or these bytes. */
-const covenant = body => Uint8Array.from([...JF4_DECLARATION, ...(typeof body === 'string' ? forth(body) : body)])
 /** What a stack should hold, written as its pushes: numbers, and $ and hex. */
 const stackOf = text => text.trim().split(/\s+/).filter(Boolean).map(w => w[0] === '$' ? w.slice(1) : hex(numberBytes(BigInt(w))))
 
