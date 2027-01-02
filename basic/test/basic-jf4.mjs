@@ -9,6 +9,8 @@
 //                        tick whose outputs are the ones the program names, and refuse it with any one thing changed
 //   loops                every FOR from, to and STEP a small number, and the counters of four loops one inside another
 //   the words            those that read the tick, signatures, CODESEPARATOR, and a script's own words on OP lines
+//   text in quotes       every character there is, and what stands around one: the bytes that &H writes, or refused
+//   against 0.1          every program above and every saved one, compiled by 0.1 as it was released, from git: the same bytes
 //   in fewer bytes       runs of words before and after `shorter`
 //   the saved programs   those of grafverse-corpus, compiled by 1.5 beta too: the same values from both, or refused by both
 //   refusals             what the compiler will not compile, and how it says so
@@ -16,6 +18,8 @@
 import fs from 'node:fs'
 import zlib from 'node:zlib'
 import { createHash, generateKeyPairSync, sign as nodeSign } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { parseBasic, compileBasic, compileCovenant, covenantUnlock, push, toBytes, op, shorter, FUNCTION, WORD, OPERATOR, BASIC_JF4_VERSION, JF4_NVERSION } from '../basic-jf4.mjs'
 import { JF4, jf4Name } from '../../tools/ops-jf4.mjs'
 import { readCovenant } from '../../tools/interpreter-jf4.mjs'
@@ -41,7 +45,7 @@ const wordsOf = (ops) => ops.map((c) => c.data ? `<${c.data.length}>` : jf4Name(
 const short = (x) => JSON.stringify(x, (_, v) => typeof v === 'bigint' ? `${v}` : v)?.slice(0, 400)
 const tally = (list) => Object.entries(list.reduce((t, k) => ({ ...t, [k]: (t[k] ?? 0) + 1 }), {})).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`).join(', ')
 
-check(BASIC_JF4_VERSION === '0.1' && JF4_NVERSION === JF4_TICK, 'the version')
+check(BASIC_JF4_VERSION === '0.2' && JF4_NVERSION === JF4_TICK, 'the version')
 
 // ── TWO COVENANTS ────────────────────────────────────────────────────────────────────────────────────────────────────
 const BASE = `VERSION JF 4
@@ -270,6 +274,58 @@ const secp = () => {
   line(`the words: ${cases.length} scripts, each leaving what it should`)
 }
 
+// ── TEXT IN QUOTES ───────────────────────────────────────────────────────────────────────────────────────────────────
+{
+  const made = (src, env) => hex(compileBasic(`VERSION JF 4\n${src}\n`, env).script), said = (src) => { try { return made(src) } catch (e) { return e.message } }
+  const plain = Array.from({ length: 95 }, (_, k) => 32 + k).filter((x) => x !== 34), all = String.fromCharCode(...plain)
+  for (let x = 0; x < 256; x++) {
+    const got = said(`x = "${String.fromCharCode(x)}"`)
+    const want = plain.includes(x) ? made(`x = &H${hex([x])}`) : x === 34 || x === 10 ? 'text in quotes ends with a " on the line it starts on' : 'is not plain ASCII, as text in quotes is: write its bytes with &H'
+    check(plain.includes(x) ? got === want : got.startsWith('BASIC: ') && got.endsWith(want), `the character ${x} in quotes: ${got}`, 'a character')
+  }
+  check(made(`x = "${all}"`) === made(`x = &H${hex([...Buffer.from(all)])}`), 'all of them together')
+  const same = [
+    ['x = ""', 'x = 0'], ['x = "it\'s : REM OP" \' said "so', `x = &H${hex([...Buffer.from("it's : REM OP")])}`], ['x = SIZE("foen")+1:y="a"', 'x = SIZE(&H666f656e) + 1\ny = &H61'], ['REM "\nx = 1 \' "', 'x = 1'],
+    ['INPUT p$\nVERIFY SAMEBYTES(CAT("foen", p), "foenjam")', 'INPUT p$\nVERIFY SAMEBYTES(CAT(&H666f656e, p), &H666f656e6a616d)'], ['PUSH "foenjam"', 'PUSH &H666f656e6a616d'], ['x = ")" + "("', 'x = &H29 + &H28'],
+  ]
+  for (const [a, b] of same) check(said(a) === made(b), `${a}: ${said(a)}`)
+  for (const [src, want] of [['x = "foen', 'BASIC: "foen: text in quotes ends with a "'], ['x = foen"', 'BASIC: ": text in quotes ends'], ['x = "na\u00efve"', 'BASIC: "\u00ef" is not plain ASCII'], ['x = "\u{1f600}"', 'BASIC: "\u{1f600}" is not plain ASCII'],
+    ['x = \u201cfoen\u201d', 'BASIC: what is "\u201c"?'], ['x = "a" "b"', 'BASIC: "b" cannot start a statement'], ['"a" = 5', 'BASIC: "a" cannot start a statement'], ['x = (1 "a"', 'BASIC: expected ), found "a"']])
+    check(said(src).startsWith(want), `${src}: ${said(src)}`)
+  // a program with each literal of its own that is text put in quotes
+  const g = makePrograms(SEED + 7)
+  let put = 0
+  for (let k = 0; k < N / 4; k++) {
+    const p = g.program(), quoted = p.src.replace(/&H([0-9a-f]+)/g, (was, h) => { const d = [...Buffer.from(h, 'hex')]; return d.every((x) => plain.includes(x)) ? (put++, `"${String.fromCharCode(...d)}"`) : was })
+    check(hex(compileBasic(quoted, p.env).script) === hex(compileBasic(p.src, p.env).script), `in quotes another script:\n${quoted}`, 'quoted')
+  }
+  check(put > N / 40, `only ${put} literals were text`)
+  line(`text in quotes: 256 characters, ${same.length} ways it may stand, and ${put} literals of programs at random: the bytes that &H writes`)
+}
+
+// ── AGAINST 0.1 ──────────────────────────────────────────────────────────────────────────────────────────────────────
+// Rule 3: a new version, proved against the old one. 0.1 is read from git as it was released
+{
+  const REV = 'abcf3f4', url = (s) => `data:text/javascript;base64,${Buffer.from(s).toString('base64')}`
+  const show = (path) => { try { return execFileSync('git', ['-C', fileURLToPath(new URL('../..', import.meta.url)), 'show', `${REV}:${path}`], { stdio: ['ignore', 'pipe', 'ignore'] }).toString() } catch { return null } }
+  const src = show('basic/basic-jf4.mjs'), ops = show('tools/ops-jf4.mjs')
+  if (src === null || ops === null) line(`against 0.1: not run, as ${REV} is not in this repository`)
+  else {
+    const was = await import(url(src.replace("'../tools/ops-jf4.mjs'", `'${url(ops)}'`)))
+    check(was.BASIC_JF4_VERSION === '0.1', `${REV} holds ${was.BASIC_JF4_VERSION}`)
+    /** What a compiler makes of a program: its script, or its words. */
+    const of = (f, src, env) => { try { return hex(f(src, env).script) } catch (e) { return e.message } }
+    const count = { programs: 0, covenants: 0, saved: 0 }
+    const both = (what, f, src, env) => { count[what]++; const a = of(was[f], src, env), b = of({ compileBasic, compileCovenant }[f], src, env); check(a === b, `0.1 makes ${a.slice(0, 200)}, and this ${b.slice(0, 200)}\n${src.slice(0, 300)}`, 'against 0.1') }
+    const g = makePrograms(SEED), h = makePrograms(SEED + 1)
+    for (let k = 0; k < N; k++) { const p = g.program(); both('programs', 'compileBasic', p.src, p.env) }
+    for (let k = 0; k < N / 2; k++) { const p = h.covenant(); both('covenants', 'compileCovenant', p.src, p.env) }
+    for (const c of JSON.parse(zlib.gunzipSync(fs.readFileSync(new URL('./grafverse-corpus/corpus.json.gz', import.meta.url)))).calls.filter((x) => x.fn === 'compileBasic'))
+      both('saved', 'compileBasic', 'VERSION JF 4\n' + c.src, { stack: c.env.stack ?? [], consts: c.env.consts ?? {} })
+    line(`against 0.1: ${count.programs} programs, ${count.covenants} covenants and ${count.saved} saved programs, each the same bytes, or refused in the same words`)
+  }
+}
+
 // ── IN FEWER BYTES ───────────────────────────────────────────────────────────────────────────────────────────────────
 {
   const { int, pick, chance, bytes } = makePrograms(SEED + 3), cases = []
@@ -357,7 +413,7 @@ const secp = () => {
     basic(`${P}INPUT DEPTH%\n`, 'DEPTH is a word, and cannot be a name of the program\'s'), basic(`${P}INPUT K%\n`, 'K is a compile-time constant too', { consts: { K: 1 } }), basic(`${P}INPUT a%, a%\n`, 'a is named twice'), covenant(`${D}INPUT a%${END}`, 'a is named twice'), basic(`${P}INPUT a%\n`, 'a is named twice', { stack: ['a'] }),
     basic(`${P}x = K\n`, 'the constant K is 1.5, and wants a whole number', { consts: { K: 1.5 } }), basic(`${P}x = K\n`, 'give one past 2^53 as a BigInt', { consts: { K: 2 ** 60 } }),
     ...[['DIM a%1', 'DIM'], ['OUTPUT 0 = THIS', 'OUTPUT'], ['SIGNED BY k', 'SIGNED BY'], ['NOT BEFORE 5', 'NOT BEFORE']].flatMap(([s, w]) => [basic(`${P}${s}\n`, `${w} is a covenant's`), ...(w === 'DIM' ? [] : [basic(`${P}IF 1 THEN\n${s}\nEND IF\n`, `${w} is a covenant's`)])]),
-    basic(`${P}x = 1\nINPUT y%\n`, 'every INPUT comes before the first statement that runs'), basic(`${P}OP DUP\nx = 1\n`, 'OP and PUSH lines come last'), basic(`${P}IF 1 THEN\nOP DUP\nEND IF\n`, 'OP and PUSH lines come last'), basic(`${P}PUSH 1 + 1\n`, 'PUSH takes a number or &H bytes'),
+    basic(`${P}x = 1\nINPUT y%\n`, 'every INPUT comes before the first statement that runs'), basic(`${P}OP DUP\nx = 1\n`, 'OP and PUSH lines come last'), basic(`${P}IF 1 THEN\nOP DUP\nEND IF\n`, 'OP and PUSH lines come last'), basic(`${P}PUSH 1 + 1\n`, 'PUSH takes a number, &H bytes or text in quotes'),
     covenant(`${I}x = 1${END}`, 'no value for the field k', { state: { a: 1 } }), covenant(`${I}x = 1${END}`, 'k is a $ field: it wants 32 bytes', { state: { a: 1, k: 5 } }), covenant(`${I}x = 1${END}`, 'k is 31 bytes, but DIM says 32', { state: { a: 1, k: Array(31).fill(0) } }),
     covenant(`${I}x = 1${END}`, 'a = 32768 does not fit in 2 bytes, which hold up to 32767', { state: { ...state, a: 32768 } }), covenant(`${I}x = 1${END}`, 'a = -32768 does not fit', { state: { ...state, a: -32768 } }), covenant(`${I}x = 1${END}`, 'the field a is 1.5, and wants a whole number', { state: { ...state, a: 1.5 } }),
     covenant(`${I}OUTPUT 0 = THIS WITH x = 5\n`, 'x is not one of the DIM fields'), covenant(`${I}FOR i = 0 TO 1\nOUTPUT 0 = THIS\nNEXT\n`, 'inside a FOR would name the same output on every pass'), covenant(`${I}OUTPUT 1 = THIS\n`, 'OUTPUT 1 on a path that has named 0'),

@@ -73,6 +73,11 @@ const PARTS = {
       ['CODESEPARATOR\nVERIFY TXVALUE >= 546\nVERIFY NSEQUENCE <= 7\nVERIFY SAMEBYTES(OUTPUTS_HASH, PREVOUTS_HASH)\n'],
       ['INPUT a$, b$\nVERIFY SAMEBYTES(BITAND(a, b), BITOR(INVERT(a), BITXOR(a, b)))\n'],
       ['INPUT a%2, b%2\nt1 = a / 3\nt2 = b * b\n', null, ['t2', 't1']],
+      ['DIM owner$32\nINPUT who$32, sig$\nVERIFY ED25519SIG(sig, who, CAT(\"a new owner for\", TXID))\nOUTPUT 0 = THIS TICKED WITH owner = who\n', { owner: key }],
+      // four characters are text; three, a quote or what does not print are bytes; and a number is a number, whatever its bytes
+      ['INPUT d$\nt1 = \"it\'s plain: 100%\"\nVERIFY SAMEBYTES(LEFT(d, SIZE(t1)), t1)\nVERIFY SAMEBYTES(d, \"foen\")\n'],
+      ['INPUT d$\nVERIFY SAMEBYTES(d, &H666f65)\nVERIFY SAMEBYTES(d, &H666f656e22)\nVERIFY SAMEBYTES(d, &H666f656e0a)\nVERIFY SAMEBYTES(d, &H666f656e7f)\n'],
+      ['INPUT x%4\nVERIFY x = 1852141414\n'],
       ['INPUT x%4\nVERIFY x > 3\nOP ?DUP\nPUSH 5\nPUSH &H0011223344\nOP CALL 9\nOP RETURN\nOP EXIT\n'],
     ]
     const namesIn = (src, word) => [...src.matchAll(new RegExp(`^${word} (.*)`, 'gm'))].flatMap((m) => m[1].split(', ').map((x) => x.replace(/[$%].*/, '')))
@@ -195,7 +200,7 @@ if (PART) {
   PARTS[PART]()
   console.log(`\u0000${pass} ${fail}`)
 } else {
-  check(UNBASIC_JF4_VERSION === '0.1', 'the version')
+  check(UNBASIC_JF4_VERSION === '0.2', 'the version')
   await Promise.all(Object.keys(PARTS).map((part) => new Promise((done) => {
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), N, SEED, part], { stdio: ['ignore', 'pipe', 'inherit'] })
     let out = ''

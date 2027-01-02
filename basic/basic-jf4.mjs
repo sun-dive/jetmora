@@ -15,6 +15,9 @@
  *   VERIFY SIZE(packed) <= 1687
  *   OUTPUT 0 = THIS TICKED WITH details = SHA256(packed)    the thread goes on: this script, its state brought up to date
  *
+ * Bytes are written in hex, &H666f656e, or as text in quotes: "foen" is the same four, one for each character. The text is
+ * plain ASCII, without a quote in it. SAMEBYTES compares bytes, and = compares numbers.
+ *
  * ── THE SCRIPT ───────────────────────────────────────────────────────────────────────────────────────────────────────
  *   the declaration   62 04 00 4A 46: VER JF 4
  *   the state         each DIM field, one push of its own width
@@ -55,7 +58,7 @@
 import { JF4 } from '../tools/ops-jf4.mjs'
 
 /** The version of this compiler: a script's bytes are a function of it. */
-export const BASIC_JF4_VERSION = '0.1'
+export const BASIC_JF4_VERSION = '0.2'
 /** JF, revision 4, as a tick names it. */
 export const JF4_NVERSION = 0x464a0004
 /** VER and those four bytes as they are written: what every script starts with. */
@@ -196,9 +199,13 @@ const KEYWORDS = new Set([
 /** The words of jetForth 4 that are written with something after them. */
 const TAKES = { DO: 'count', '?DO': 'count', CALL: 'count', 'ABORT"': 'data' }
 
+/** Whether a byte may stand in quotes as its character: a space, or what prints in ASCII, but the quote that ends the text. */
+export const isText = (byte) => byte >= 0x20 && byte <= 0x7e && byte !== 0x22
+
 /**
  * Keywords are case-insensitive, names case-sensitive. A newline is a token, as a one-line IF ends with its line. `&H` is
- * hex BYTES. A `'` or REM comments to the end of the line. `OP name`, a line of its own, is a word of jetForth 4.
+ * hex BYTES, and text in quotes its characters' bytes. A `'` or REM comments to the end of the line. `OP name`, a line of
+ * its own, is a word of jetForth 4.
  */
 function lex(src) {
   const out = []
@@ -220,6 +227,13 @@ function lex(src) {
       if (!h.length || h.length % 2) throw new Error(`BASIC: &H${h.slice(0, 20)}: a hex literal is whole BYTES, so it needs an even number of digits`)
       out.push({ k: 'hex', v: h, d: h.match(/../g).map((x) => parseInt(x, 16)) })
       i += 2 + h.length; continue
+    }
+    if (c === '"') {
+      const said = at(/[^"\n]*/y, i + 1), odd = [...said].find((x) => !isText(x.codePointAt(0)))
+      if (src[i + 1 + said.length] !== '"') throw new Error(`BASIC: "${said.slice(0, 20)}: text in quotes ends with a " on the line it starts on`)
+      if (odd) throw new Error(`BASIC: ${JSON.stringify(odd)} is not plain ASCII, as text in quotes is: write its bytes with &H`)
+      out.push({ k: 'text', v: `"${said}"`, d: [...said].map((x) => x.charCodeAt(0)) })
+      i += said.length + 2; continue
     }
     if (/[0-9]/.test(c)) {
       const written = at(/[0-9._]*/y, i), raw = written.replace(/_/g, '')
@@ -297,7 +311,7 @@ class Parser {
     if (!t || t.k === 'eol') throw new Error(`BASIC: an expression ends early, at ${this.found()}`)
     this.next()
     if (t.k === 'num') return { t: 'num', v: t.n }
-    if (t.k === 'hex') return { t: 'bytes', d: t.d }
+    if (t.k === 'hex' || t.k === 'text') return { t: 'bytes', d: t.d }
     if (t.k === 'kw' && t.v === 'NOT') return { t: 'call', f: 'NOT', a: [this.atom()] }
     if (t.v === '-') {
       const e = this.atom()
@@ -1123,7 +1137,7 @@ export function compileBasic(src, env = {}) {
     if (s.t === 'word') return s.chunks
     if (s.e.t === 'bytes') return [push(s.e.d)]
     if (s.e.t === 'num') return [pushNumber(s.e.v)]
-    throw new Error('BASIC: PUSH takes a number or &H bytes, as it is')
+    throw new Error('BASIC: PUSH takes a number, &H bytes or text in quotes, as it is')
   })
   const ops = [...r.ops, ...asWritten], script = Uint8Array.from([...DECLARATION, ...toBytes(ops)])
   return { script, ops, inputs, stack: tail.length ? null : r.stack, words: tail.length ? null : checkLimits(script, ops) }

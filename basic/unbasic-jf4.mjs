@@ -37,9 +37,9 @@
  */
 import { JF4, jf4Name } from '../tools/ops-jf4.mjs'
 import { DECLARATION, GIVES_FLAG, FUNCTION, OPERATOR, WORD, V, N, C, bin, numberOf, snum, push, fixedWidth, lengthBytes, chunksOf, constValue,
-  assignedBy, readsOf, mapReadings, widthsAt, compileBasic, compileCovenant } from './basic-jf4.mjs'
+  assignedBy, readsOf, mapReadings, widthsAt, isText, compileBasic, compileCovenant } from './basic-jf4.mjs'
 
-export const UNBASIC_JF4_VERSION = '0.1'
+export const UNBASIC_JF4_VERSION = '0.2'
 
 const same = (a, b) => a.length === b.length && a.every((x, k) => x === b[k])
 const hex = (d) => d.map((x) => x.toString(16).padStart(2, '0')).join('')
@@ -1304,11 +1304,13 @@ const plain = (s) => s.t === 'if' ? { ...s, then: s.then.map(plain), else: s.els
 
 // ── THE TEXT ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 const BINDS = { OR: 1, AND: 2, '=': 3, '<>': 3, '<': 3, '>': 3, '<=': 3, '>=': 3, '+': 4, '-': 4, '*': 5, '/': 5, '^': 6 }
+/** Bytes as they are written: in quotes where they are text, four or more of them, as fewer look like it by chance; else in hex. */
+const literal = (d) => !d.length ? '0' : d.length >= 4 && d.every(isText) ? `"${d.map((x) => String.fromCharCode(x)).join('')}"` : `&H${hex(d)}`
 /** An expression as it is written, in brackets where what is around it binds tighter than `least`. */
 function textOf(e, least = 0) {
   switch (e.t) {
     case 'num': return `${e.v}`
-    case 'bytes': return e.d.length ? `&H${hex(e.d)}` : '0'
+    case 'bytes': return literal(e.d)
     case 'var': return e.v
     case 'neg': return e.e.t === 'var' || e.e.t === 'call' ? `-${textOf(e.e)}` : `-(${textOf(e.e)})`
     case 'call': return `${e.f}(${e.a.map((x) => textOf(x)).join(', ')})`
