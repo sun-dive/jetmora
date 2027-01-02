@@ -404,6 +404,14 @@ final class ThreadStore
         $b = $st->fetchColumn();
         return $b === false ? null : $b;
     }
+    /** The thread an entry belongs to, or null: an entry of no thread, or no such entry. */
+    public function genesisOf(int $seq): ?string
+    {
+        $st = $this->db->prepare('SELECT genesis FROM entries WHERE seq=?');
+        $st->execute([$seq]);
+        $g = $st->fetchColumn();
+        return $g === false ? null : $g;
+    }
     /**
      * ★★ PRUNE — spec §5c. Discard entry bodies below $upTo, and tree nodes below $level for the
      * ranges they cover. Keeps subtree roots at $level, so K = 2^$level entries share one node.

@@ -25,7 +25,7 @@
 //                      the reading stops, with a 'paging' problem
 //     report.genesis   { id, sourceHash, script, state, authorised, commitment }: the service's genesis, its id checked
 //     report.service   { seq, count }: op=tip's answer, asked before the first page
-//     report.ticks     [{ position, seq, bytes, hash, entry, link, spent, verdict, pruned?, why? }], oldest first
+//     report.ticks     [{ position, seq, bytes, hash, entry, link, spent, verdict, pruned?, withheld?, why? }], oldest first
 //         position     1 for the first tick; seq is the service's own sequence number, across all its threads
 //         link         true, false (a broken link), or null: not checked, because the body before it is pruned
 //         spent        { locking, value }: the output it was judged against, or null when it was not judged
@@ -36,15 +36,16 @@
 //                      the service's words, "the tip has no output N to spend") | { noVerdict, message } (VersionError,
 //                      JfHostError, Jf4HostError or SvCryptoError, the PHP judge's words for the first) | null when it
 //                      could not be judged, and `why` says why
-//     report.gaps      [{ position, seq }]: each pruned body. Its tick cannot be checked, and nor can the link of the
-//                      tick after it, nor that tick's script: the output it spends is in the pruned body
+//     report.gaps      [{ position, seq }]: each pruned body, and each the service keeps back from this reader. Its tick
+//                      cannot be checked, and nor can the link of the tick after it, nor that tick's script: the output
+//                      it spends is in the body not given
 //     report.problems  [{ position, seq, kind, detail }], kind one of
 //                      'malformed'          not a covenant entry, or not canonical
 //                      'broken link'        input 0 does not name the tick before it
 //                      'refused'            the script refused it, or it spends an output that is not there
 //                      'no verdict'         this reader cannot judge it (the lock it spends declares no version, or one
 //                                           nothing here judges; a library missing)
-//                      'unjudged'           the output it spends is in a pruned body, or in an entry that does not decode
+//                      'unjudged'           the output it spends is in a body not given, or in an entry that does not decode
 //                      'inputs not judged'  more than one input: input 0 is judged, the others spend outputs of other
 //                                           threads, which this reader does not hold (the service refuses such a tick)
 //                      'paging'             the service's pages did not move forward (a page that repeats, or says
@@ -55,8 +56,8 @@
 //                                           op=tip's count. position is where the missing ticks begin
 //     report.tip       { position, seq, hash, bytes, entry, outputs, index, checked }: the newest tick read, or the
 //                      genesis (position 0, seq null, its one output) when the thread has none. index is the tip's tick
-//                      index: its nSequence (spec §3), 0 for the genesis. outputs is null when the tip's body is pruned,
-//                      and then nothing can spend it. checked: its link and its script both held
+//                      index: its nSequence (spec §3), 0 for the genesis. outputs is null when the tip's body is not
+//                      given, and then nothing can spend it. checked: its link and its script both held
 //     report.count     how many ticks were read;  report.complete  no gaps and no problems
 //
 // ⚠ A HOLDER CAN RE-ENCODE A TIP'S PUSHES. The unlocking script must be byte pushes only, and no rule asks for the
@@ -109,14 +110,14 @@ export async function readThread(service, genesisId, { crypto = jfCrypto, limit 
   while (!stuck) {
     const page = await service.entries(genesis.id, after, limit)
     last = page
-    for (const { seq, bytes } of page.entries) {
+    for (const { seq, bytes, withheld } of page.entries) {
       // each page must move forward: every seq past the one before it
       if (!Number.isInteger(seq) || seq <= after) {
         problem(position + 1, seq, 'paging', `the service gave seq ${seq} after seq ${after}: its pages do not move forward, so reading stops here`)
         stuck = true
         break
       }
-      const t = await check(++position, seq, bytes, before, crypto, report)
+      const t = await check(++position, seq, bytes, before, crypto, report, withheld)
       report.ticks.push(t.tick)
       before = t.next
       after = seq
@@ -143,7 +144,7 @@ export async function readThread(service, genesisId, { crypto = jfCrypto, limit 
   const tip = report.ticks.at(-1)
   report.tip = tip === undefined
     ? { position: 0, seq: null, hash: genesis.id, bytes: null, entry: null, outputs: before.outputs, index: 0, checked: true }
-    : { position: tip.position, seq: tip.seq, hash: tip.hash, bytes: tip.pruned ? null : tip.bytes, entry: tip.entry,
+    : { position: tip.position, seq: tip.seq, hash: tip.hash, bytes: tip.bytes.length === 0 ? null : tip.bytes, entry: tip.entry,
         outputs: tip.entry?.outputs ?? null, index: tip.entry?.inputs[0].sequence ?? null,
         checked: tip.link === true && tip.verdict?.accepted === true }
   report.complete = report.gaps.length === 0 && report.problems.length === 0
@@ -172,12 +173,12 @@ export async function readBack(service, genesisId, { before = null, limit = 20, 
   if (before === null && shown.length && shown[0].seq !== page.tip)
     problem(shown[0].seq, 'missing', `the newest tick read is seq ${shown[0].seq}, and the service names seq ${page.tip} as the tip`)
   for (let k = 0; k < shown.length; k++) {
-    const { seq, bytes, ts } = shown[k]
-    const prior = k + 1 < shown.length ? spentFrom(shown[k + 1].bytes)
-      : older ? spentFrom(older.bytes)
+    const { seq, bytes, ts, withheld } = shown[k]
+    const prior = k + 1 < shown.length ? spentFrom(shown[k + 1].bytes, shown[k + 1].withheld)
+      : older ? spentFrom(older.bytes, older.withheld)
       : page.more ? { hash: null, outputs: null, why: `the service says the thread holds older entries, and gave none before seq ${seq}` }
       : { hash: genesis.id, outputs: [{ value: 0n, locking: genesis.script }], why: null }
-    const t = await check(null, seq, bytes, prior, crypto, report)
+    const t = await check(null, seq, bytes, prior, crypto, report, withheld)
     t.tick.ts = ts
     report.ticks.push(t.tick)
   }
@@ -186,23 +187,25 @@ export async function readBack(service, genesisId, { before = null, limit = 20, 
   return report
 }
 
+/** What the tick after an entry spends where the service gives no body of that entry: pruned, or kept back */
+const notGiven = withheld => ({ hash: null, outputs: null, why: `the output it spends is in a ${withheld ? 'body kept back' : 'pruned body'}` })
 /** What the tick after an entry spends, from the entry's bytes, as check() gives it as `next`, the entry not judged */
-function spentFrom(b) {
-  if (b.length === 0) return { hash: null, outputs: null, why: 'the output it spends is in a pruned body' }
+function spentFrom(b, withheld = false) {
+  if (b.length === 0) return notGiven(withheld)
   const hash = Uint8Array.from(sha256d(b))
   try { return { hash, outputs: parseEntry(b).outputs, why: null } }
   catch { return { hash, outputs: null, why: 'the output it spends is in an entry that does not decode' } }
 }
 
 /** One tick: its report, and what the tick after it spends. */
-async function check(position, seq, b, before, crypto, report) {
+async function check(position, seq, b, before, crypto, report, withheld = false) {
   const tick = { position, seq, bytes: b, hash: null, entry: null, link: null, spent: null, verdict: null }
   const problem = (kind, detail) => report.problems.push({ position, seq, kind, detail })
   if (b.length === 0) {
-    tick.pruned = true
-    tick.why = 'pruned: the service no longer holds this body'
+    tick[withheld ? 'withheld' : 'pruned'] = true
+    tick.why = withheld ? 'kept back: the service does not give this body to this reader' : 'pruned: the service no longer holds this body'
     report.gaps.push({ position, seq })
-    return { tick, next: { hash: null, outputs: null, why: 'the output it spends is in a pruned body' } }
+    return { tick, next: notGiven(withheld) }
   }
   tick.hash = Uint8Array.from(sha256d(b))
   let e

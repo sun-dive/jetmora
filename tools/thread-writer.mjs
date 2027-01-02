@@ -47,7 +47,7 @@
 //   - this writer recorded a successor of one of the tip's outputs for this thread: it stood on the tip before, and the
 //     record decides what may follow (the same successor, or resend)
 //   - every tick after this writer's newest confirmed tick (after the genesis, when it has none in this thread) is
-//     linked and judged accepted by the reader, or is this writer's own. A pruned body, or a tick 'unjudged', with
+//     linked and judged accepted by the reader, or is this writer's own. A body not given, or a tick 'unjudged', with
 //     'no verdict' or with 'inputs not judged' there stops it: ThreadBroken, with the reason
 // Wherever they are, a broken link, a refused tick, an entry that is not one, and a read the service did not let finish
 // ('missing', 'paging') stop it too: ThreadBroken. And when this writer's newest confirmed tick is not in the thread at
@@ -283,7 +283,7 @@ export class ThreadWriter {
     this.#fields = report.genesis
     const broken = report.problems.find(p => BROKEN.has(p.kind))
     if (broken) throw new ThreadBroken(report, broken)
-    if (report.tip.outputs === null) throw new WriterError('the thread\'s tip is pruned: no output of it is held to spend')
+    if (report.tip.outputs === null) throw new WriterError('the service does not give the thread\'s tip, pruned or kept back: no output of it can be spent')
     await this.#standBehind(report)
     this.#tip = report.tip
     return { tip: this.#tip, report }
@@ -462,7 +462,7 @@ export class ThreadWriter {
       const { seq, count } = await this.service.tip(this.genesis)
       if (seq === null) return { seq, count, hash: this.genesis, bytes: null }
       const e = await this.service.entry(seq)
-      if (e === null || e.pruned) return { seq, count, hash: null, bytes: null, pruned: e?.pruned === true }
+      if (!e?.bytes) return { seq, count, hash: null, bytes: null, pruned: e?.pruned === true }
       return { seq, count, hash: Uint8Array.from(sha256d(e.bytes)), bytes: e.bytes }
     } catch (x) {
       return { error: x.message, hash: null }

@@ -5,9 +5,9 @@
 // only translates HTTP to it. ⚠ A thread service serves PROOFS. It does not adjudicate, and has no opinion of its
 // own about what the entries mean: a tick's script decides whether it is recorded (append.php).
 //
-// ⚠ CORS is open on reads and that is correct: a thread service's contents are public by
-//   construction, and a browser-side verifier is exactly the client this is for. Writes are gated by
-//   the append rule's signature, not by origin.
+// ⚠ CORS is open on reads and that is correct: a browser-side verifier is exactly the client this is for, and
+//   what a service gives anybody is public by construction. What it gives only some readers is its operator's
+//   policy (below), which reads the request itself. Writes are gated by the append rule's signature, not by origin.
 declare(strict_types=1);
 require_once __DIR__ . '/store.php';
 require_once __DIR__ . '/genesis.php';
@@ -110,11 +110,25 @@ $db->exec('PRAGMA busy_timeout=10000');  // ⚠ match ThreadStore's ATTR_TIMEOUT
 $store = new ThreadStore(DB_PATH);
 $registry = new GenesisRegistry($db);
 $heads = new HeadStore($db);
-// ⏭ The operator's own policy (spec §4.5): a price, an account, a rate limit. A file beside this one
-//   returning ['register' => fn(): bool, 'append' => fn(string $genesisId, string $hexKey): bool].
-//   Not a validity check, and not part of the protocol; absent, everything is admitted.
+// ⏭ The operator's own policy (spec §4.5): a price, an account, a rate limit, and who is given what. A file beside
+//   this one returning ['register' => fn(): bool, 'append' => fn(string $genesisId, string $hexKey): bool,
+//                       'read' => fn(string $genesisId, int $seq, string $body): bool], each of them optional.
+//   Not a validity check, and not part of the protocol; absent, everything is admitted, and given to anybody.
+//   read: whether this request is given this entry's body ($genesisId '' for an entry of no thread). One kept back
+//   holds its place: its sequence number, its time and its proofs are given, and the answer says it is kept back.
 $policy = is_file(__DIR__ . '/policy.php') ? (require __DIR__ . '/policy.php') : [];
 if (!is_array($policy)) $policy = [];
+$keptBack = fn(string $genesis, int $seq, string $body): bool =>
+    $body !== '' && isset($policy['read']) && !$policy['read']($genesis, $seq, $body);
+// an answer that depends on who asks is that reader's alone
+if (isset($policy['read'])) header('Cache-Control: no-store');
+/** One thread's entries as this request is given them: a body kept back is empty, as a pruned one is, and marked */
+$given = fn(string $genesis, array $rows): array => array_map(
+    fn($r) => $keptBack($genesis, $r['seq'], $r['body']) ? ['body' => '', 'withheld' => true] + $r : $r, $rows);
+/** An entry of a JSON list. ts: when this host received it, its time for the tick, in Unix time, UTC (null on a row
+ *  from before times were kept) */
+$listed = fn(array $r): array => ['seq' => $r['seq'], 'entry' => $hex($r['body']), 'ts' => $r['ts']]
+    + (isset($r['withheld']) ? ['withheld' => true] : []);
 
 $op = $_GET['op'] ?? '';
 $n = $store->size();
@@ -177,6 +191,9 @@ case 'entry':
     //    ⇒ 410, not 404: the entry existed and is still provable, it is simply no longer held here.
     if ($body === '') out(['error' => 'pruned — not held by this service',
                            'note' => 'still provable given the body; see spec §5c.2 for where to obtain it'], 410);
+    if ($keptBack((string)$store->genesisOf($seq), $seq, $body))
+        out(['error' => 'kept back: this service does not give this entry to this reader',
+             'note' => 'it is held, and its proofs are given'], 403);
     out(['seq' => $seq, 'entry' => $hex($body)]);
 
 // ── one thread, read back — the index per covenant ────────────────────────────────────────────
@@ -184,14 +201,12 @@ case 'entries':
     $g = $unhex((string)($_GET['genesis'] ?? ''), 32);
     $after = (int)($_GET['after'] ?? -1);
     $limit = (int)($_GET['limit'] ?? 256);
-    $rows = $store->entriesOf($g, $after, $limit);
+    $rows = $given($g, $store->entriesOf($g, $after, $limit));
     $tip = $store->tipOf($g);
     if ($packedOut)   // each entry: 4-byte length ‖ bytes — the relay's framing, so one parser serves both
         outBytes(implode('', array_map(fn($r) => $lp($r['body']), $rows)), 200,
                  ['X-Tip' => $tip ?? -1, 'X-Count' => count($rows), 'X-More' => ($rows !== [] && end($rows)['seq'] < $tip) ? 1 : 0]);
-    // ts: when this host received each entry, its time for the tick, in Unix time, UTC (null on a row from before times were kept)
-    out(['genesis' => $hex($g), 'after' => $after,
-         'entries' => array_map(fn($r) => ['seq' => $r['seq'], 'entry' => $hex($r['body']), 'ts' => $r['ts']], $rows),
+    out(['genesis' => $hex($g), 'after' => $after, 'entries' => array_map($listed, $rows),
          'tip' => $tip, 'more' => $rows !== [] && end($rows)['seq'] < $tip]);
 
 // ── one thread, read back from its tip: newest first, before a seq (from the tip when none is given) ─────────
@@ -201,10 +216,9 @@ case 'back':
     $g = $unhex((string)($_GET['genesis'] ?? ''), 32);
     $before = isset($_GET['before']) && $_GET['before'] !== '' ? (int)$_GET['before'] : null;
     $limit = (int)($_GET['limit'] ?? 256);
-    $rows = $store->entriesBefore($g, $before, $limit);
+    $rows = $given($g, $store->entriesBefore($g, $before, $limit));
     $older = $rows !== [] && $store->entriesBefore($g, end($rows)['seq'], 1) !== [];
-    out(['genesis' => $hex($g), 'before' => $before,
-         'entries' => array_map(fn($r) => ['seq' => $r['seq'], 'entry' => $hex($r['body']), 'ts' => $r['ts']], $rows),
+    out(['genesis' => $hex($g), 'before' => $before, 'entries' => array_map($listed, $rows),
          'tip' => $store->tipOf($g), 'more' => $older]);
 
 case 'find':

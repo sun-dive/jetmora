@@ -19,13 +19,15 @@
 //       have every tick judged against the wrong lock.
 //   tip(id) → { seq, count }       the newest entry's sequence number (null when the thread has none), and how many
 //   entries(id, after = -1, limit = 256) → { entries: [{ seq, bytes, ts }], tip, more }
-//       one page of the thread, oldest first. ⚠ A pruned body is held as zero bytes: bytes.length === 0. ts: when the
-//       service received the entry, its time for the tick, in Unix time (seconds since 1970-01-01 UTC, the same on every
-//       host; a page shows it in its viewer's timezone); null where it kept none
+//       one page of the thread, oldest first. ⚠ A pruned body is held as zero bytes: bytes.length === 0. So is one the
+//       service's operator keeps back from this reader, and that entry has withheld: true. ts: when the service received
+//       the entry, its time for the tick, in Unix time (seconds since 1970-01-01 UTC, the same on every host; a page
+//       shows it in its viewer's timezone); null where it kept none
 //   back(id, before = null, limit = 256) → { entries: [{ seq, bytes, ts }], tip, more }
 //       one page of the thread NEWEST first: the entries before seq `before`, from the tip when it is null. more: the
 //       thread holds entries older than the last one given
-//   entry(seq) → { seq, bytes } | { seq, pruned: true } | null      one entry by its sequence number; null if none
+//   entry(seq) → { seq, bytes } | { seq, pruned: true } | { seq, withheld: true } | null
+//       one entry by its sequence number; withheld when it is held and kept back from this reader; null if none
 //   register({ sourceHash, script, state, authorised }) → id
 //       authorised packed (tools/genesis.mjs: AUTH_OPEN or authorisedHashes). The id the service answers must be the id
 //       the fields hash to (tools/genesis.mjs create), or this throws.
@@ -74,8 +76,9 @@ function same(a, b) {
   return true
 }
 
-/** An entry as the service gives it: its seq, its bytes, and when the service received it (null where it kept none) */
-const entryOf = e => ({ seq: e.seq, bytes: unhex(e.entry), ts: Number.isInteger(e.ts) ? e.ts : null })
+/** An entry as the service gives it: its seq, its bytes, when the service received it (null where it kept none), and
+ *  withheld where its body is kept back */
+const entryOf = e => ({ seq: e.seq, bytes: unhex(e.entry), ts: Number.isInteger(e.ts) ? e.ts : null, ...(e.withheld === true ? { withheld: true } : {}) })
 
 export class ThreadService {
   /**
@@ -148,6 +151,7 @@ export class ThreadService {
     const r = await this.request(`op=entry&seq=${seq}`)
     if (r.status === 404) return null
     if (r.status === 410) return { seq, pruned: true }
+    if (r.status === 403) return { seq, withheld: true }
     if (r.status !== 200 || typeof r.json?.entry !== 'string') throw new ServiceError(`entry ${seq}: ${r.status} ${r.json?.error ?? ''}`, r.status, r.json)
     return { seq, bytes: unhex(r.json.entry) }
   }

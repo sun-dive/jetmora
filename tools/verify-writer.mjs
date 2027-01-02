@@ -45,6 +45,9 @@
 //             tick after them. Each reported by position, nothing skipped, the verdicts PHP's; a writer will not extend it
 //   pruned    bodies pruned by the store's retention: each a gap, by position and seq, its entry a 410; the writer that
 //             wrote the tip extends the thread, and a writer with no tick of its own in it does not
+//   keptBack  an operator's policy.php with a read rule, asked with each entry's thread and seq: a body kept back is a gap
+//             that says so, its seq, its time and its proof still given, its entry a 403; a writer extends nothing on a tip
+//             it is not given. The reader the rule lets through is given every body, and its writer extends the thread
 //   genesis   a service that gives another script for a genesis is caught
 //   sv        SV threads, pay-to-key-hash, the covenant signed with a secp256k1 key (node's here; a page's is its wallet's,
 //             as WebCrypto has none), each append with an Ed25519 key, then with a secp256k1 one: ticks land and read
@@ -239,6 +242,14 @@ switch ($op) {
   case 'snapshot': $pdo->exec('VACUUM INTO ' . $pdo->quote($argv[4])); break;
 }`
 const store = (op, ...a) => execFileSync('php', ['-r', STORE_PHP, '--', join(DOCROOT, 'threads'), DB, op, ...a]).toString()
+/** The operator's policy.php, its read rule keeping these entries back from all but the reader who names their thread; or none */
+const keepBack = seqs => {
+  const at = f => join(DOCROOT, 'threads', f)
+  if (seqs === null) { rmSync(at('policy.php')); return }
+  writeFileSync(at('kept.json'), JSON.stringify(seqs))
+  writeFileSync(at('policy.php'), `<?php return ['read' => fn(string $g, int $seq, string $body): bool => $body !== '' && strlen($g) === 32
+    && (!in_array($seq, json_decode((string)file_get_contents(__DIR__ . '/kept.json'), true), true) || ($_SERVER['HTTP_X_READER'] ?? '') === bin2hex($g))];`)
+}
 /** The host copied, and restored from a copy: the database file replaced between two requests, as a restore from backup does */
 let snaps = 0
 const snapshot = tag => { const f = join(TMP, `copy-${++snaps}-${tag}.db`); store('snapshot', f); return f }
@@ -838,6 +849,41 @@ const SCENARIOS = {
          `the writer of the tip stands behind it, and extends the pruned thread (${r5.status}); that tick reads back linked and accepted`)
   },
 
+  async keptBack(M, c) {
+    const T = await thread('kept back'), { w } = writerOf(M, T), r = []
+    for (let k = 0; k < 4; k++) r.push(await w.write(counter))
+    const whole = new M.ThreadService(BASE), before = await whole.entries(T.id)
+    try {
+      keepBack([r[1].seq, r[3].seq])
+      const list = await whole.entries(T.id), back = await whole.back(T.id), kept = e => e.withheld === true && e.bytes.length === 0
+      c.ok(before.entries.every(e => e.bytes.length > 0 && !('withheld' in e)) && list.entries.map(kept).join() === 'false,true,false,true'
+           && list.entries.every((e, k) => e.seq === r[k].seq && Number.isInteger(e.ts) && (kept(e) || same(e.bytes, r[k].bytes)))
+           && JSON.stringify(back.entries.map(e => [e.seq, kept(e)])) === JSON.stringify(list.entries.map(e => [e.seq, kept(e)]).reverse()),
+           'two bodies of four kept back: each empty and marked, its seq and its time given, the others whole, oldest first and newest first')
+      const one = await whole.entry(r[1].seq), other = await whole.entry(r[0].seq)
+      const raw = await fetch(`${BASE}?op=entry&seq=${r[1].seq}`), proof = await fetch(`${BASE}?op=inclusion&leaf=${r[1].seq}`)
+      c.ok(one?.withheld === true && one.bytes === undefined && !one.pruned && same(other.bytes, r[0].bytes) && raw.status === 403 && /kept back/.test((await raw.json()).error) && proof.status === 200,
+           `one entry asked for: kept back is a 403 that says so, and its proof is given (${proof.status})`)
+      const bin = new DataView(await (await fetch(`${BASE}?op=entries&genesis=${hex(T.id)}&f=bin`)).arrayBuffer()), sizes = []
+      for (let at = 0; at < bin.byteLength; at += 4 + sizes.at(-1)) sizes.push(bin.getUint32(at))
+      c.ok(sizes.join() === [r[0].bytes.length, 0, r[2].bytes.length, 0].join(), `in the packed form, zero bytes: ${sizes.join(', ')}`)
+      const rep = await M.readThread(whole, T.id), rb = await M.readBack(whole, T.id, { limit: 10 })
+      c.ok(JSON.stringify(rep.gaps) === JSON.stringify([1, 3].map(k => ({ position: k + 1, seq: r[k].seq }))) && /^kept back/.test(rep.ticks[1].why) && rep.ticks[1].withheld === true && !rep.ticks[1].pruned
+           && rep.tip.bytes === null && rep.problems.map(p => `${p.position} ${p.kind}`).join() === '3 unjudged' && /kept back/.test(rep.problems[0].detail)
+           && JSON.stringify(rb.gaps.map(g => g.seq)) === JSON.stringify(rep.gaps.map(g => g.seq).reverse()),
+           `read: each a gap that says why, and the tick after one is not judged: "${rep.ticks[1].why}"; "${rep.ticks[2].why}"`)
+      const fresh = writerOf(M, T), e = await thrown(() => fresh.w.write(counter))
+      c.ok(e instanceof M.WriterError && /kept back/.test(e.message) && fresh.t.appends() === 0, `a writer extends nothing on a tip it is not given: ${e?.message}`)
+      const as = id => new M.ThreadService(BASE, { fetch: (url, init) => fetch(url, { ...init, headers: { ...init?.headers, 'X-Reader': hex(id) } }) })
+      const wrong = await as(sha256(utf8('another thread'))).entry(r[1].seq), mine = await M.readThread(as(T.id), T.id), single = await as(T.id).entry(r[1].seq)
+      const owner = new M.ThreadWriter({ service: as(T.id), genesis: T.id, key: OWNER, unlock: M.basicUnlock(OWNER), ledger: M.memoryLedger() }), r5 = await owner.write(counter)
+      c.ok(wrong.withheld === true && mine.complete && mine.count === 4 && same(single.bytes, r[1].bytes) && r5.status === 201,
+           `the reader the rule lets through is given every body, and its writer extends the thread (${r5.status}); one who names another thread is not`)
+    } finally { keepBack(null) }
+    const after = await whole.entries(T.id)
+    c.ok(after.entries.length === 5 && after.entries.every(e => e.bytes.length > 0), 'with no read rule, every body is given to anybody')
+  },
+
   async genesis(M, c) {
     const T = await thread('genesis')
     const t = tap()
@@ -1138,7 +1184,7 @@ console.log('\n── mutants: the modules altered in copies; each copy must fai
     ['thread-reader.mjs', 'the link not checked', 'same(input.prevEntry, before.hash)', 'true', ['reader']],
     ['thread-reader.mjs', 'a pruned body passed over without a gap', '    report.gaps.push({ position, seq })\n', '', ['pruned']],
     ['thread-reader.mjs', 'the output spent taken as output 0, whatever the outpoint', 'before.outputs[input.index]', 'before.outputs[0]', ['reader']],
-    ['thread-reader.mjs', 'readBack judges each tick against its own outputs, not the entry before it', 'const prior = k + 1 < shown.length ? spentFrom(shown[k + 1].bytes)', 'const prior = k + 1 < shown.length ? spentFrom(shown[k].bytes)', ['back']],
+    ['thread-reader.mjs', 'readBack judges each tick against its own outputs, not the entry before it', 'const prior = k + 1 < shown.length ? spentFrom(shown[k + 1].bytes, shown[k + 1].withheld)', 'const prior = k + 1 < shown.length ? spentFrom(shown[k].bytes, shown[k].withheld)', ['back']],
     ['thread-reader.mjs', 'readBack: the first tick of the thread spends nothing', "      : { hash: genesis.id, outputs: [{ value: 0n, locking: genesis.script }], why: null }\n    const t = await check(null", "      : { hash: null, outputs: null, why: 'nothing' }\n    const t = await check(null", ['back']],
     ['thread-reader.mjs', 'the genesis output valued 1, not 0', '{ value: 0n, locking: genesis.script }', '{ value: 1n, locking: genesis.script }', ['lands']],
     ['thread-reader.mjs', 'the canonical form not checked', 'try { e = parseEntry(b); assertCanonical(b) }', 'try { e = parseEntry(b) }', ['reader']],
@@ -1147,6 +1193,9 @@ console.log('\n── mutants: the modules altered in copies; each copy must fai
     ['thread-reader.mjs', 'no bound past op=tip\'s count', '    } else if (position > held.count + slack) {', '    } else if (false) {', ['liars']],
     ['thread-reader.mjs', 'the shortfall not reported', '    if (short.length) problem(', '    if (false) problem(', ['liars']],
     ['thread-service.mjs', 'the genesis not checked against its id', 'if (got !== want || String(g.id).toLowerCase() !== want)', 'if (false)', ['genesis']],
+    ['thread-reader.mjs', 'a body kept back said to be pruned', "tick[withheld ? 'withheld' : 'pruned'] = true\n    tick.why = withheld ? ", "tick[withheld ? 'withheld' : 'pruned'] = true\n    tick.why = false ? ", ['keptBack']],
+    ['thread-service.mjs', 'an entry kept back (403) not told apart from an error', '    if (r.status === 403) return { seq, withheld: true }\n', '', ['keptBack']],
+    ['thread-service.mjs', 'a body kept back not marked', ', ...(e.withheld === true ? { withheld: true } : {})', '', ['keptBack']],
     ['thread-service.mjs', 'a pruned entry (410) read as no such entry', '    if (r.status === 410) return { seq, pruned: true }', '    if (r.status === 410) return null', ['pruned']],
     ['thread.mjs', 'tick(): the skeleton\'s preimage over a value of 0', 'scriptCode: bytes(prevLocking), value }))', 'scriptCode: bytes(prevLocking), value: 0n }))', ['lands']],
     ['thread.mjs', 'tick(): the unlocking script built over another preimage than the entry\'s', 'const unlocking = await buildUnlocking(pre)', 'const unlocking = await buildUnlocking(pre.map((x, i) => i === 4 ? x ^ 1 : x))', ['lands']],
